@@ -1,0 +1,54 @@
+name: demo-hill-climb
+strategy_id: hill_climb
+strategy_options:
+  max_candidate_variants: 1
+target_id: approved-coding-agent
+mutable_paths:
+  - target/prompts/agent.md
+dataset:
+  dataset_id: local-demo-v1
+  revision: "1"
+  tasks:
+    - task_id: train-001
+      role: train
+      input_digest: sha256:2a89e602c1928b472be4422259d207e3b4e263d45ab671469f990eabfc3e0daf
+      expected_fixture_outcome: pass
+    - task_id: gate-001
+      role: gate
+      input_digest: sha256:2d5021a025c32714dd5a6b4c4cdb3c6d40b723c2e096bde5bc621e2422855b1d
+      expected_fixture_outcome: pass
+    - task_id: gate-002
+      role: gate
+      input_digest: sha256:a8d672bb224c3605c1ccb9c269c364de78673600d823c0457324240c1e9e2283
+      expected_fixture_outcome: fail
+evaluation:
+  mode: DEMO
+  role: gate
+  model:
+    profile_id: deterministic-evaluator-v1
+    model_id: fake-deterministic-v1
+    settings:
+      temperature: 0.0
+      top_p: 1.0
+      max_output_tokens: 1024
+  runtime:
+    runtime_id: fixture-runtime-v1
+    runtime_version: "1"
+  evaluator:
+    evaluator_id: fixture-evaluator-v1
+    evaluator_version: "1"
+    metric_id: task-pass-rate
+    metric_version: "1"
+  task_limits:
+    max_wall_seconds: 60
+    max_tool_calls: 20
+    max_output_bytes: 100000
+  evaluation_seed: 101
+budgets:
+  max_generations: 2
+  max_attempts: 10
+  max_wall_seconds: 300
+  max_tokens: 20000
+run_seed: 42
+proposer_profile_id: deterministic-proposer-v1
+
