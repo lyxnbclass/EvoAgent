@@ -21,6 +21,9 @@ dev = [
   "types-PyYAML==6.0.12.20261111",
 ]
 
+[project.scripts]
+evoagent = "evoagent.cli:main"
+
 [tool.setuptools.packages.find]
 include = ["evoagent*"]
 

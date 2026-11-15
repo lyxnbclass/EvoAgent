@@ -1,4 +1,4 @@
-"""EvoAgent core contracts for the M0 scaffold."""
+"""EvoAgent deterministic core and M1 evolution engine."""
 
 __version__ = "0.1.0"
 

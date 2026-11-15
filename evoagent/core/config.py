@@ -8,6 +8,7 @@ from typing import Any
 import yaml
 
 from evoagent.core.contracts import (
+    EvaluationRole,
     EvaluationTaskIdentity,
     ExperimentDefinition,
     FrozenEvaluationContract,
@@ -41,17 +42,19 @@ def load_config(path: str | Path) -> ExperimentDefinition:
 
 def build_frozen_evaluation_contract(
     config: ExperimentDefinition,
+    role: EvaluationRole | None = None,
 ) -> FrozenEvaluationContract:
+    selected_role = role or config.evaluation.role
     selected_tasks = tuple(
         EvaluationTaskIdentity(task_id=task.task_id, content_digest=task.content_digest)
         for task in config.dataset.tasks
-        if task.role is config.evaluation.role
+        if task.role is selected_role
     )
     return FrozenEvaluationContract(
         mode=config.evaluation.mode,
         dataset_id=config.dataset.dataset_id,
         dataset_revision=config.dataset.revision,
-        role=config.evaluation.role,
+        role=selected_role,
         evaluation_tasks=selected_tasks,
         model=config.evaluation.model,
         runtime=config.evaluation.runtime,

@@ -229,6 +229,20 @@ class ExperimentDefinition(ContractModel):
             self.strategy_options, HillClimbOptions
         ):
             raise ValueError("hill_climb requires HillClimbOptions")
+        if self.strategy_id is StrategyId.HILL_CLIMB:
+            assert isinstance(self.strategy_options, HillClimbOptions)
+            if not any(task.role is EvaluationRole.TRAIN for task in self.dataset.tasks):
+                raise ValueError("hill_climb requires at least one train-role fixture")
+            minimum_attempts = (
+                2
+                + self.budgets.max_generations * self.strategy_options.max_candidate_variants
+                + max(0, self.budgets.max_generations - 1)
+            )
+            if self.budgets.max_attempts < minimum_attempts:
+                raise ValueError(
+                    "hill_climb max_attempts must cover train and gate baselines, every "
+                    "configured candidate evaluation, and a train refresh between generations"
+                )
         if self.evaluation.mode is not EvaluationMode.DEMO:
             raise ValueError("M0 config loading supports DEMO only; REAL mode is not implemented")
         if self.evaluation.role is not EvaluationRole.GATE:

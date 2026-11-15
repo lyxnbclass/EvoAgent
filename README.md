@@ -1,12 +1,14 @@
 # EvoAgent
 
-EvoAgent is an independent, local-first project for evaluating coding-agent harness strategies. The planned v1 product is a working browser console backed by a reproducible evaluation engine. See PRD.md, TECHNICAL_DESIGN.md, and PLAN.md for the approved product and milestone boundaries.
+EvoAgent is an independent, local-first project for evaluating coding-agent harness strategies. The final v1 deliverable is a working browser console backed by a reproducible evaluation engine. See PRD.md, TECHNICAL_DESIGN.md, and PLAN.md for the product and milestone boundaries.
 
 ## Implemented
 
-M0 provides immutable Pydantic contracts, safe YAML configuration loading, versioned canonical JSON hashing, and deterministic non-executable fixtures. It does not run experiments. No engine, CLI, API, database, worker, sandbox, or web application is implemented yet.
+M0 provides immutable Pydantic contracts, safe YAML configuration loading, versioned canonical JSON hashing, and deterministic non-executable fixtures.
 
-The score comparability key is computed only from a FrozenEvaluationContract. The per-run manifest separately records strategy, target, budgets, and run seed. For the same frozen evaluation, Hill Climb and PPC therefore share a comparison key while retaining distinct manifest hashes.
+M1 adds a persistent deterministic Hill Climb engine, explicit state transitions, a SQLite event log, immutable logical evaluation receipts, bounded retries, recovery, and a CLI. The DEMO produces one accepted candidate and one rejected candidate. It is synthetic fixture behavior, not evidence of coding-task performance. No candidate code, shell command, benchmark, or model API is executed.
+
+The strategy receives public train task descriptors and certified train results only. Gate labels remain inside the trusted deterministic evaluator; Sealed tasks are never evaluated in M1. Candidate decisions use the persisted gate score. run_manifest_hash remains separate from the evaluation-only score_comparability_key.
 
 ## Local setup
 
@@ -19,9 +21,25 @@ python -m venv .venv
 python -m pip install -e ".[dev]" --index-url https://pypi.org/simple
 ~~~
 
-On macOS or Linux, use python3 --version and python3 -m venv .venv, then source .venv/bin/activate.
+On macOS or Linux, use python3 -m venv .venv and source .venv/bin/activate.
 
-## M0 checks
+## Run the deterministic DEMO
+
+~~~powershell
+python -m evoagent demo --db .evoagent/demo.sqlite3
+python -m evoagent list --db .evoagent/demo.sqlite3
+python -m evoagent show --experiment-id YOUR_EXPERIMENT_ID --db .evoagent/demo.sqlite3
+~~~
+
+The evoagent console command is installed by the editable package as an equivalent entry point. To run a different validated config, use python -m evoagent run --config configs/demo.yaml --db .evoagent/demo.sqlite3. Resume an interrupted run with python -m evoagent resume --experiment-id YOUR_EXPERIMENT_ID --db .evoagent/demo.sqlite3.
+
+The SQLite database and its WAL files are local runtime data and are ignored by Git. M1 runs in one process with SQLite WAL; it is not a multi-worker queue.
+
+## M1 budget rule
+
+max_attempts counts every role-specific evaluation attempt, including failed attempts and retries. The configured number of Hill Climb candidate variants is evaluated for every generation; all proposals must fit that cap. Configuration validation reserves at least 2 + max_generations * max_candidate_variants + max(0, max_generations - 1) attempts for the train and gate baseline, all candidate gate evaluations, and one train refresh between generations. Retries consume remaining slots; if none remain, the run fails before starting another evaluation. The deterministic evaluator does not consume or report real token, cost, or wall-time usage.
+
+## Checks
 
 ~~~powershell
 python -m pytest -q
@@ -29,8 +47,6 @@ python -m ruff check .
 python -m mypy evoagent
 python -m compileall -q evoagent
 ~~~
-
-The example config is configs/demo.yaml. Loading it validates typed data; it does not start a run or execute task code. Missing usage values in future records remain nullable, not zero.
 
 ## Project documents
 
@@ -43,4 +59,4 @@ The example config is configs/demo.yaml. Loading it validates typed data; it doe
 - docs/STATUS.md: verified progress and actual command results
 - docs/REFERENCES.md: prior art and attribution
 
-The final browser console is mandatory for v1. DEMO must eventually pass through the same engine and persisted records as other clients; M0 fixtures are only contract/test inputs and are not a mock scoring engine.
+The final browser console remains mandatory for v1. It is scheduled for M5; M1 does not implement Web or API components.

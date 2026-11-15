@@ -112,6 +112,28 @@ class ConfigValidationTests(unittest.TestCase):
                 with self.assertRaises(ValidationError):
                     ExperimentDefinition.model_validate(payload)
 
+    def test_hill_climb_candidate_variants_are_reserved_in_attempt_budget(self) -> None:
+        under_budget = demo_config_data()
+        under_budget["strategy_options"]["max_candidate_variants"] = 2
+        under_budget["budgets"]["max_attempts"] = 6
+        with self.assertRaises(ValidationError):
+            ExperimentDefinition.model_validate(under_budget)
+
+        sufficient_budget = demo_config_data()
+        sufficient_budget["strategy_options"]["max_candidate_variants"] = 2
+        sufficient_budget["budgets"]["max_attempts"] = 7
+        ExperimentDefinition.model_validate(sufficient_budget)
+
+    def test_hill_climb_requires_train_feedback_fixture(self) -> None:
+        payload = demo_config_data()
+        payload["dataset"]["tasks"] = [
+            task
+            for task in payload["dataset"]["tasks"]
+            if task["role"] != "train"
+        ]
+        with self.assertRaises(ValidationError):
+            ExperimentDefinition.model_validate(payload)
+
     def test_unknown_or_unsafe_mutation_paths_reject(self) -> None:
         for path in ("target/source/app.py", "../target/prompts/agent.md"):
             payload = demo_config_data()

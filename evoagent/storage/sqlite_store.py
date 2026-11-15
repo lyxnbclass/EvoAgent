@@ -1,0 +1,1310 @@
+"""Transactional SQLite repository for M1 experiments and evaluation receipts."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import cast
+
+from pydantic import BaseModel
+
+from evoagent.core.contracts import (
+    AttemptStatus,
+    CandidateStatus,
+    CertifiedEvaluation,
+    EvaluationAttempt,
+    EvaluationRole,
+    ExperimentDefinition,
+    TaskResult,
+)
+from evoagent.core.engine_contracts import (
+    EVOLUTION_TRANSITIONS,
+    CandidateDecision,
+    CandidateVersion,
+    EvolutionState,
+    StateEventView,
+)
+from evoagent.core.hashing import canonical_sha256
+
+
+class StoreIntegrityError(RuntimeError):
+    """Raised when persisted records violate an M1 immutability invariant."""
+
+
+class AttemptLimitExceeded(StoreIntegrityError):
+    """Raised atomically when an experiment has no evaluation-attempt slots left."""
+
+
+@dataclass(frozen=True, slots=True)
+class ExperimentCheckpoint:
+    experiment_id: str
+    config: ExperimentDefinition
+    state: EvolutionState
+    resume_state: EvolutionState | None
+    current_generation: int
+    frontier_candidate_id: str | None
+    training_candidate_id: str | None
+    current_candidate_ids: tuple[str, ...]
+    manifest_hash: str
+    comparability_key: str
+    last_error: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateRecord:
+    version: CandidateVersion
+    decision_reason: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class StoredCertification:
+    evaluation: CertifiedEvaluation
+    score: float
+    contract_digest: str
+
+
+class SQLiteStore:
+    """Single-process, single-writer SQLite store with immutable score receipts."""
+
+    _SCHEMA_VERSION = 3
+
+    def __init__(self, database: str | Path) -> None:
+        database_text = str(database)
+        if database_text != ":memory:":
+            database_path = Path(database_text).expanduser()
+            database_path.parent.mkdir(parents=True, exist_ok=True)
+            database_text = str(database_path)
+        self._connection = sqlite3.connect(
+            database_text,
+            timeout=30.0,
+            isolation_level=None,
+        )
+        self._connection.row_factory = sqlite3.Row
+        self._connection.execute("PRAGMA foreign_keys = ON")
+        self._connection.execute("PRAGMA busy_timeout = 30000")
+        self._connection.execute("PRAGMA journal_mode = WAL")
+        self._migrate()
+
+    def close(self) -> None:
+        self._connection.close()
+
+    def __enter__(self) -> SQLiteStore:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
+        self.close()
+
+    @contextmanager
+    def _transaction(self) -> Iterator[None]:
+        self._connection.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+            self._connection.commit()
+        except Exception:
+            self._connection.rollback()
+            raise
+
+    def _migrate(self) -> None:
+        version_row = self._connection.execute("PRAGMA user_version").fetchone()
+        version = int(version_row[0]) if version_row is not None else 0
+        if version > self._SCHEMA_VERSION:
+            raise StoreIntegrityError("database schema is newer than this EvoAgent version")
+        if version == self._SCHEMA_VERSION:
+            return
+        if version == 1:
+            self._connection.executescript(
+                """
+                BEGIN IMMEDIATE;
+                ALTER TABLE state_events ADD COLUMN trace_id TEXT NOT NULL DEFAULT '';
+                UPDATE state_events
+                SET trace_id = 'trace-' || substr(experiment_id, -32)
+                WHERE trace_id = '';
+                CREATE INDEX IF NOT EXISTS events_by_trace
+                    ON state_events(trace_id, sequence);
+                PRAGMA user_version = 2;
+                COMMIT;
+                """
+            )
+            version = 2
+        if version == 2:
+            self._connection.executescript(
+                """
+                BEGIN IMMEDIATE;
+                DROP TRIGGER IF EXISTS certification_requires_completed_attempt;
+                CREATE TRIGGER certification_requires_completed_attempt
+                BEFORE INSERT ON certified_evaluations
+                WHEN NOT EXISTS (
+                    SELECT 1 FROM evaluation_attempts
+                    WHERE attempt_id = NEW.source_attempt_id
+                      AND experiment_id = NEW.experiment_id
+                      AND candidate_id = NEW.candidate_id
+                      AND evaluation_key = NEW.evaluation_key
+                      AND role = NEW.role
+                      AND status = 'completed'
+                )
+                BEGIN
+                    SELECT RAISE(ABORT, 'certification requires a completed matching attempt');
+                END;
+                CREATE TABLE IF NOT EXISTS allowed_state_transitions (
+                    from_state TEXT NOT NULL,
+                    to_state TEXT NOT NULL,
+                    PRIMARY KEY (from_state, to_state)
+                );
+                CREATE TRIGGER IF NOT EXISTS experiment_state_transition_guard
+                BEFORE UPDATE OF state, current_generation ON experiments
+                WHEN
+                    (
+                        NEW.state != OLD.state
+                        AND NOT EXISTS (
+                            SELECT 1 FROM allowed_state_transitions
+                            WHERE from_state = OLD.state AND to_state = NEW.state
+                        )
+                    )
+                    OR NEW.current_generation < OLD.current_generation
+                    OR (
+                        NEW.current_generation != OLD.current_generation
+                        AND NOT (
+                            NEW.state = 'analyzing'
+                            AND OLD.state IN ('baselining', 'next_generation')
+                            AND NEW.current_generation = OLD.current_generation + 1
+                        )
+                    )
+                    OR (
+                        NEW.state = 'analyzing'
+                        AND OLD.state IN ('baselining', 'next_generation')
+                        AND NEW.current_generation != OLD.current_generation + 1
+                    )
+                BEGIN
+                    SELECT RAISE(ABORT, 'illegal experiment state or generation transition');
+                END;
+                CREATE TRIGGER IF NOT EXISTS attempt_identity_immutable
+                BEFORE UPDATE OF attempt_id, experiment_id, candidate_id, evaluation_key,
+                    role, started_at ON evaluation_attempts
+                BEGIN
+                    SELECT RAISE(ABORT, 'evaluation attempt identity is immutable');
+                END;
+                CREATE TRIGGER IF NOT EXISTS attempt_terminal_immutable
+                BEFORE UPDATE ON evaluation_attempts
+                WHEN OLD.status IN ('completed', 'failed')
+                BEGIN
+                    SELECT RAISE(ABORT, 'terminal evaluation attempts are immutable');
+                END;
+                CREATE TRIGGER IF NOT EXISTS attempt_no_delete
+                BEFORE DELETE ON evaluation_attempts
+                BEGIN
+                    SELECT RAISE(ABORT, 'evaluation attempts are append-only');
+                END;
+                CREATE TRIGGER IF NOT EXISTS attempt_status_transition_guard
+                BEFORE UPDATE OF status ON evaluation_attempts
+                WHEN NOT (
+                    OLD.status = 'running' AND NEW.status IN ('completed', 'failed')
+                )
+                BEGIN
+                    SELECT RAISE(ABORT, 'illegal evaluation attempt status transition');
+                END;
+                PRAGMA user_version = 3;
+                COMMIT;
+                """
+            )
+            self._seed_state_transitions()
+            return
+        if version != 0:
+            raise StoreIntegrityError(f"no migration path for database schema version {version}")
+        self._connection.executescript(
+            """
+            BEGIN IMMEDIATE;
+            CREATE TABLE IF NOT EXISTS experiments (
+                experiment_id TEXT PRIMARY KEY,
+                config_json TEXT NOT NULL,
+                state TEXT NOT NULL,
+                resume_state TEXT,
+                current_generation INTEGER NOT NULL DEFAULT 0,
+                frontier_candidate_id TEXT,
+                training_candidate_id TEXT,
+                current_candidate_ids_json TEXT NOT NULL DEFAULT '[]',
+                manifest_hash TEXT NOT NULL,
+                comparability_key TEXT NOT NULL,
+                last_error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS candidates (
+                candidate_id TEXT PRIMARY KEY,
+                experiment_id TEXT NOT NULL REFERENCES experiments(experiment_id),
+                generation INTEGER NOT NULL,
+                parent_candidate_id TEXT REFERENCES candidates(candidate_id),
+                tree_digest TEXT NOT NULL,
+                snapshot_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                score REAL,
+                decision_reason TEXT,
+                created_at TEXT NOT NULL,
+                UNIQUE (experiment_id, generation, candidate_id)
+            );
+            CREATE INDEX IF NOT EXISTS candidates_by_experiment_generation
+                ON candidates(experiment_id, generation, created_at);
+            CREATE TABLE IF NOT EXISTS evaluation_attempts (
+                attempt_id TEXT PRIMARY KEY,
+                experiment_id TEXT NOT NULL REFERENCES experiments(experiment_id),
+                candidate_id TEXT NOT NULL REFERENCES candidates(candidate_id),
+                evaluation_key TEXT NOT NULL,
+                role TEXT NOT NULL,
+                status TEXT NOT NULL,
+                task_results_json TEXT,
+                error TEXT,
+                started_at TEXT NOT NULL,
+                finished_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS attempts_by_logical_key
+                ON evaluation_attempts(experiment_id, evaluation_key, status);
+            CREATE TRIGGER IF NOT EXISTS attempt_identity_immutable
+            BEFORE UPDATE OF attempt_id, experiment_id, candidate_id, evaluation_key,
+                role, started_at ON evaluation_attempts
+            BEGIN
+                SELECT RAISE(ABORT, 'evaluation attempt identity is immutable');
+            END;
+            CREATE TRIGGER IF NOT EXISTS attempt_terminal_immutable
+            BEFORE UPDATE ON evaluation_attempts
+            WHEN OLD.status IN ('completed', 'failed')
+            BEGIN
+                SELECT RAISE(ABORT, 'terminal evaluation attempts are immutable');
+            END;
+            CREATE TRIGGER IF NOT EXISTS attempt_no_delete
+            BEFORE DELETE ON evaluation_attempts
+            BEGIN
+                SELECT RAISE(ABORT, 'evaluation attempts are append-only');
+            END;
+            CREATE TRIGGER IF NOT EXISTS attempt_status_transition_guard
+            BEFORE UPDATE OF status ON evaluation_attempts
+            WHEN NOT (
+                OLD.status = 'running' AND NEW.status IN ('completed', 'failed')
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'illegal evaluation attempt status transition');
+            END;
+            CREATE TABLE IF NOT EXISTS certified_evaluations (
+                evaluation_key TEXT PRIMARY KEY,
+                experiment_id TEXT NOT NULL REFERENCES experiments(experiment_id),
+                candidate_id TEXT NOT NULL REFERENCES candidates(candidate_id),
+                source_attempt_id TEXT NOT NULL UNIQUE
+                    REFERENCES evaluation_attempts(attempt_id),
+                role TEXT NOT NULL,
+                candidate_tree_digest TEXT NOT NULL,
+                contract_digest TEXT NOT NULL,
+                score REAL NOT NULL CHECK(score >= 0.0 AND score <= 1.0),
+                evaluation_json TEXT NOT NULL,
+                receipt_digest TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS certifications_by_candidate_role
+                ON certified_evaluations(experiment_id, candidate_id, role);
+            CREATE TABLE IF NOT EXISTS state_events (
+                sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                experiment_id TEXT NOT NULL REFERENCES experiments(experiment_id),
+                trace_id TEXT NOT NULL,
+                from_state TEXT,
+                to_state TEXT NOT NULL,
+                generation INTEGER NOT NULL,
+                candidate_id TEXT,
+                payload_json TEXT NOT NULL,
+                occurred_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS events_by_experiment
+                ON state_events(experiment_id, sequence);
+            CREATE INDEX IF NOT EXISTS events_by_trace
+                ON state_events(trace_id, sequence);
+            CREATE TABLE IF NOT EXISTS allowed_state_transitions (
+                from_state TEXT NOT NULL,
+                to_state TEXT NOT NULL,
+                PRIMARY KEY (from_state, to_state)
+            );
+            CREATE TRIGGER IF NOT EXISTS certified_evaluations_no_update
+            BEFORE UPDATE ON certified_evaluations
+            BEGIN
+                SELECT RAISE(ABORT, 'certified evaluations are immutable');
+            END;
+            CREATE TRIGGER IF NOT EXISTS certified_evaluations_no_delete
+            BEFORE DELETE ON certified_evaluations
+            BEGIN
+                SELECT RAISE(ABORT, 'certified evaluations are immutable');
+            END;
+            CREATE TRIGGER IF NOT EXISTS candidate_snapshot_immutable
+            BEFORE UPDATE OF experiment_id, generation, parent_candidate_id,
+                tree_digest, snapshot_json ON candidates
+            BEGIN
+                SELECT RAISE(ABORT, 'candidate snapshots are immutable');
+            END;
+            CREATE TRIGGER IF NOT EXISTS certification_requires_completed_attempt
+            BEFORE INSERT ON certified_evaluations
+            WHEN NOT EXISTS (
+                SELECT 1 FROM evaluation_attempts
+                WHERE attempt_id = NEW.source_attempt_id
+                  AND experiment_id = NEW.experiment_id
+                  AND candidate_id = NEW.candidate_id
+                  AND evaluation_key = NEW.evaluation_key
+                  AND role = NEW.role
+                  AND status = 'completed'
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'certification requires a completed matching attempt');
+            END;
+            CREATE TRIGGER IF NOT EXISTS experiment_state_transition_guard
+            BEFORE UPDATE OF state, current_generation ON experiments
+            WHEN
+                (
+                    NEW.state != OLD.state
+                    AND NOT EXISTS (
+                        SELECT 1 FROM allowed_state_transitions
+                        WHERE from_state = OLD.state AND to_state = NEW.state
+                    )
+                )
+                OR NEW.current_generation < OLD.current_generation
+                OR (
+                    NEW.current_generation != OLD.current_generation
+                    AND NOT (
+                        NEW.state = 'analyzing'
+                        AND OLD.state IN ('baselining', 'next_generation')
+                        AND NEW.current_generation = OLD.current_generation + 1
+                    )
+                )
+                OR (
+                    NEW.state = 'analyzing'
+                    AND OLD.state IN ('baselining', 'next_generation')
+                    AND NEW.current_generation != OLD.current_generation + 1
+                )
+            BEGIN
+                SELECT RAISE(ABORT, 'illegal experiment state or generation transition');
+            END;
+            PRAGMA user_version = 3;
+            COMMIT;
+            """
+        )
+        self._seed_state_transitions()
+
+    def _seed_state_transitions(self) -> None:
+        transitions = (
+            (source.value, destination.value)
+            for source, destinations in EVOLUTION_TRANSITIONS.items()
+            for destination in destinations
+        )
+        with self._transaction():
+            self._connection.executemany(
+                "INSERT OR IGNORE INTO allowed_state_transitions (from_state, to_state) "
+                "VALUES (?, ?)",
+                transitions,
+            )
+
+    @staticmethod
+    def _now() -> str:
+        return datetime.now(UTC).isoformat()
+
+    @staticmethod
+    def _dump_json(value: object) -> str:
+        if isinstance(value, BaseModel):
+            payload: object = value.model_dump(mode="json")
+        else:
+            payload = value
+        return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+    @staticmethod
+    def _payload_json(payload: dict[str, str | int | float | bool | None] | None) -> str:
+        return json.dumps(payload or {}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+    def create_experiment(
+        self,
+        config: ExperimentDefinition,
+        manifest_hash: str,
+        comparability_key: str,
+    ) -> str:
+        experiment_id = f"experiment-{uuid.uuid4().hex}"
+        now = self._now()
+        with self._transaction():
+            self._connection.execute(
+                """
+                INSERT INTO experiments (
+                    experiment_id, config_json, state, manifest_hash, comparability_key,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    experiment_id,
+                    self._dump_json(config),
+                    EvolutionState.INITIALIZED.value,
+                    manifest_hash,
+                    comparability_key,
+                    now,
+                    now,
+                ),
+            )
+            self._insert_event(
+                experiment_id,
+                None,
+                EvolutionState.INITIALIZED,
+                0,
+                None,
+                {"event": "experiment_created"},
+                now,
+            )
+        return experiment_id
+
+    def get_experiment(self, experiment_id: str) -> ExperimentCheckpoint:
+        row = self._connection.execute(
+            "SELECT * FROM experiments WHERE experiment_id = ?",
+            (experiment_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"unknown experiment: {experiment_id}")
+        candidate_ids = cast(list[str], json.loads(str(row["current_candidate_ids_json"])))
+        resume_value = row["resume_state"]
+        return ExperimentCheckpoint(
+            experiment_id=str(row["experiment_id"]),
+            config=ExperimentDefinition.model_validate_json(str(row["config_json"])),
+            state=EvolutionState(str(row["state"])),
+            resume_state=EvolutionState(str(resume_value)) if resume_value else None,
+            current_generation=int(row["current_generation"]),
+            frontier_candidate_id=(
+                str(row["frontier_candidate_id"]) if row["frontier_candidate_id"] else None
+            ),
+            training_candidate_id=(
+                str(row["training_candidate_id"]) if row["training_candidate_id"] else None
+            ),
+            current_candidate_ids=tuple(candidate_ids),
+            manifest_hash=str(row["manifest_hash"]),
+            comparability_key=str(row["comparability_key"]),
+            last_error=str(row["last_error"]) if row["last_error"] else None,
+        )
+
+    def list_experiments(self) -> tuple[ExperimentCheckpoint, ...]:
+        rows = self._connection.execute(
+            "SELECT experiment_id FROM experiments ORDER BY created_at, experiment_id"
+        ).fetchall()
+        return tuple(self.get_experiment(str(row["experiment_id"])) for row in rows)
+
+    def transition(
+        self,
+        experiment_id: str,
+        expected_state: EvolutionState,
+        to_state: EvolutionState,
+        *,
+        generation: int | None = None,
+        candidate_id: str | None = None,
+        payload: dict[str, str | int | float | bool | None] | None = None,
+    ) -> None:
+        now = self._now()
+        with self._transaction():
+            row = self._connection.execute(
+                "SELECT state, current_generation FROM experiments WHERE experiment_id = ?",
+                (experiment_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"unknown experiment: {experiment_id}")
+            if str(row["state"]) != expected_state.value:
+                raise StoreIntegrityError("state transition checkpoint changed unexpectedly")
+            if to_state not in EVOLUTION_TRANSITIONS[expected_state]:
+                raise StoreIntegrityError(
+                    f"illegal state transition {expected_state.value} -> {to_state.value}"
+                )
+            current_generation = int(row["current_generation"])
+            if (
+                expected_state in {EvolutionState.BASELINING, EvolutionState.NEXT_GENERATION}
+                and to_state is EvolutionState.ANALYZING
+            ):
+                if generation != current_generation + 1:
+                    raise StoreIntegrityError("entering ANALYZING must increment generation by one")
+            elif generation is not None and generation != current_generation:
+                raise StoreIntegrityError("generation may change only when entering ANALYZING")
+            next_generation = generation if generation is not None else current_generation
+            self._connection.execute(
+                """
+                UPDATE experiments
+                SET state = ?, resume_state = NULL, current_generation = ?,
+                    last_error = NULL, updated_at = ?
+                WHERE experiment_id = ?
+                """,
+                (to_state.value, next_generation, now, experiment_id),
+            )
+            self._insert_event(
+                experiment_id,
+                expected_state,
+                to_state,
+                next_generation,
+                candidate_id,
+                payload,
+                now,
+            )
+
+    def mark_interrupted(self, experiment_id: str, resume_state: EvolutionState) -> None:
+        now = self._now()
+        with self._transaction():
+            row = self._connection.execute(
+                "SELECT state, resume_state, current_generation "
+                "FROM experiments WHERE experiment_id = ?",
+                (experiment_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"unknown experiment: {experiment_id}")
+            current = EvolutionState(str(row["state"]))
+            if current in {EvolutionState.COMPLETED, EvolutionState.FAILED}:
+                return
+            if current is EvolutionState.INTERRUPTED:
+                if str(row["resume_state"]) != resume_state.value:
+                    raise StoreIntegrityError("duplicate interruption changed its resume state")
+                return
+            if EvolutionState.INTERRUPTED not in EVOLUTION_TRANSITIONS[current]:
+                raise StoreIntegrityError(f"state {current.value} cannot be interrupted")
+            if resume_state not in EVOLUTION_TRANSITIONS[EvolutionState.INTERRUPTED]:
+                raise StoreIntegrityError(
+                    f"state {resume_state.value} cannot be resumed from interruption"
+                )
+            self._connection.execute(
+                """
+                UPDATE experiments SET state = ?, resume_state = ?, updated_at = ?
+                WHERE experiment_id = ?
+                """,
+                (
+                    EvolutionState.INTERRUPTED.value,
+                    resume_state.value,
+                    now,
+                    experiment_id,
+                ),
+            )
+            self._insert_event(
+                experiment_id,
+                current,
+                EvolutionState.INTERRUPTED,
+                int(row["current_generation"]),
+                None,
+                {"resume_state": resume_state.value},
+                now,
+            )
+
+    def fail_experiment(self, experiment_id: str, reason: str) -> None:
+        now = self._now()
+        safe_reason = reason[:500]
+        with self._transaction():
+            row = self._connection.execute(
+                "SELECT state, current_generation FROM experiments WHERE experiment_id = ?",
+                (experiment_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"unknown experiment: {experiment_id}")
+            current = EvolutionState(str(row["state"]))
+            if current in {EvolutionState.COMPLETED, EvolutionState.FAILED}:
+                return
+            if EvolutionState.FAILED not in EVOLUTION_TRANSITIONS[current]:
+                raise StoreIntegrityError(f"state {current.value} cannot fail")
+            self._connection.execute(
+                """
+                UPDATE experiments
+                SET state = ?, resume_state = NULL, last_error = ?, updated_at = ?
+                WHERE experiment_id = ?
+                """,
+                (EvolutionState.FAILED.value, safe_reason, now, experiment_id),
+            )
+            self._insert_event(
+                experiment_id,
+                current,
+                EvolutionState.FAILED,
+                int(row["current_generation"]),
+                None,
+                {"reason": safe_reason},
+                now,
+            )
+
+    def save_current_candidate_ids(
+        self,
+        experiment_id: str,
+        candidate_ids: tuple[str, ...],
+    ) -> None:
+        with self._transaction():
+            self._connection.execute(
+                """
+                UPDATE experiments
+                SET current_candidate_ids_json = ?, updated_at = ?
+                WHERE experiment_id = ?
+                """,
+                (self._dump_json(list(candidate_ids)), self._now(), experiment_id),
+            )
+
+    def save_baseline_frontier(self, experiment_id: str, candidate_id: str) -> None:
+        with self._transaction():
+            self._connection.execute(
+                """
+                UPDATE experiments
+                SET frontier_candidate_id = ?, training_candidate_id = ?, updated_at = ?
+                WHERE experiment_id = ?
+                """,
+                (candidate_id, candidate_id, self._now(), experiment_id),
+            )
+
+    def save_training_candidate(self, experiment_id: str, candidate_id: str) -> None:
+        with self._transaction():
+            self._connection.execute(
+                "UPDATE experiments SET training_candidate_id = ?, updated_at = ? "
+                "WHERE experiment_id = ?",
+                (candidate_id, self._now(), experiment_id),
+            )
+
+    def add_candidate(self, experiment_id: str, version: CandidateVersion) -> None:
+        now = self._now()
+        with self._transaction():
+            existing = self._connection.execute(
+                "SELECT experiment_id, snapshot_json FROM candidates WHERE candidate_id = ?",
+                (version.candidate_id,),
+            ).fetchone()
+            snapshot = self._dump_json(version)
+            if existing is not None:
+                if (
+                    str(existing["experiment_id"]) != experiment_id
+                    or str(existing["snapshot_json"]) != snapshot
+                ):
+                    raise StoreIntegrityError("candidate ID already names a different snapshot")
+                return
+            if version.parent_candidate_id is not None:
+                parent = self._connection.execute(
+                    "SELECT experiment_id FROM candidates WHERE candidate_id = ?",
+                    (version.parent_candidate_id,),
+                ).fetchone()
+                if parent is None or str(parent["experiment_id"]) != experiment_id:
+                    raise StoreIntegrityError("candidate parent must belong to this experiment")
+            self._connection.execute(
+                """
+                INSERT INTO candidates (
+                    candidate_id, experiment_id, generation, parent_candidate_id,
+                    tree_digest, snapshot_json, status, score, decision_reason, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    version.candidate_id,
+                    experiment_id,
+                    version.generation,
+                    version.parent_candidate_id,
+                    version.tree_digest,
+                    snapshot,
+                    version.status.value,
+                    version.score,
+                    version.decision_reason,
+                    now,
+                ),
+            )
+
+    def get_candidate(self, candidate_id: str) -> CandidateRecord:
+        row = self._connection.execute(
+            "SELECT * FROM candidates WHERE candidate_id = ?",
+            (candidate_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"unknown candidate: {candidate_id}")
+        version = CandidateVersion.model_validate_json(str(row["snapshot_json"])).model_copy(
+            update={
+                "status": CandidateStatus(str(row["status"])),
+                "score": float(row["score"]) if row["score"] is not None else None,
+                "decision_reason": (
+                    str(row["decision_reason"]) if row["decision_reason"] else None
+                ),
+            }
+        )
+        return CandidateRecord(
+            version=version,
+            decision_reason=str(row["decision_reason"]) if row["decision_reason"] else None,
+        )
+
+    def list_candidates(self, experiment_id: str) -> tuple[CandidateRecord, ...]:
+        rows = self._connection.execute(
+            "SELECT candidate_id FROM candidates WHERE experiment_id = ? "
+            "ORDER BY generation, created_at, candidate_id",
+            (experiment_id,),
+        ).fetchall()
+        return tuple(self.get_candidate(str(row["candidate_id"])) for row in rows)
+
+    def candidates_for_generation(
+        self,
+        experiment_id: str,
+        generation: int,
+    ) -> tuple[CandidateRecord, ...]:
+        rows = self._connection.execute(
+            "SELECT candidate_id FROM candidates WHERE experiment_id = ? AND generation = ? "
+            "AND generation > 0 ORDER BY created_at, candidate_id",
+            (experiment_id, generation),
+        ).fetchall()
+        return tuple(self.get_candidate(str(row["candidate_id"])) for row in rows)
+
+    def mark_candidate_invalid(self, candidate_id: str, reason: str) -> None:
+        with self._transaction():
+            self._connection.execute(
+                "UPDATE candidates SET status = ?, decision_reason = ? WHERE candidate_id = ?",
+                (CandidateStatus.INVALID.value, reason[:500], candidate_id),
+            )
+
+    def save_candidate_score(self, candidate_id: str, score: float) -> None:
+        with self._transaction():
+            self._connection.execute(
+                "UPDATE candidates SET score = ? WHERE candidate_id = ?",
+                (score, candidate_id),
+            )
+
+    def record_decisions(
+        self,
+        experiment_id: str,
+        generation: int,
+        frontier_candidate_id: str,
+        decisions: tuple[CandidateDecision, ...],
+    ) -> None:
+        now = self._now()
+        with self._transaction():
+            row = self._connection.execute(
+                "SELECT state, current_generation, frontier_candidate_id "
+                "FROM experiments WHERE experiment_id = ?",
+                (experiment_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"unknown experiment: {experiment_id}")
+            if str(row["state"]) != EvolutionState.DECIDING.value:
+                raise StoreIntegrityError("candidate decisions require the deciding state")
+            if int(row["current_generation"]) != generation:
+                raise StoreIntegrityError("candidate decisions do not match the active generation")
+            if EvolutionState.RECORDED not in EVOLUTION_TRANSITIONS[EvolutionState.DECIDING]:
+                raise StoreIntegrityError("decision state cannot be recorded")
+            candidate_rows = self._connection.execute(
+                "SELECT candidate_id FROM candidates WHERE experiment_id = ? AND generation = ?",
+                (experiment_id, generation),
+            ).fetchall()
+            persisted_ids = {str(candidate_row["candidate_id"]) for candidate_row in candidate_rows}
+            decision_ids = [decision.candidate_id for decision in decisions]
+            if len(decision_ids) != len(set(decision_ids)) or set(decision_ids) != persisted_ids:
+                raise StoreIntegrityError("decisions must cover every candidate exactly once")
+            accepted_ids = [
+                decision.candidate_id
+                for decision in decisions
+                if decision.status is CandidateStatus.ACCEPTED
+            ]
+            current_frontier = row["frontier_candidate_id"]
+            if len(accepted_ids) > 1:
+                raise StoreIntegrityError("Hill Climb may accept at most one frontier candidate")
+            if accepted_ids:
+                if frontier_candidate_id != accepted_ids[0]:
+                    raise StoreIntegrityError("accepted candidate must become the active frontier")
+            elif not current_frontier or frontier_candidate_id != str(current_frontier):
+                raise StoreIntegrityError("rejected candidates must preserve the active frontier")
+            for decision in decisions:
+                cursor = self._connection.execute(
+                    """
+                    UPDATE candidates
+                    SET status = ?, score = COALESCE(?, score), decision_reason = ?
+                    WHERE candidate_id = ? AND experiment_id = ?
+                    """,
+                    (
+                        decision.status.value,
+                        decision.score,
+                        decision.reason,
+                        decision.candidate_id,
+                        experiment_id,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    raise StoreIntegrityError("candidate decision refers to a missing candidate")
+            self._connection.execute(
+                """
+                UPDATE experiments
+                SET state = ?, frontier_candidate_id = ?, current_candidate_ids_json = '[]',
+                    resume_state = NULL, updated_at = ?
+                WHERE experiment_id = ?
+                """,
+                (
+                    EvolutionState.RECORDED.value,
+                    frontier_candidate_id,
+                    now,
+                    experiment_id,
+                ),
+            )
+            self._insert_event(
+                experiment_id,
+                EvolutionState.DECIDING,
+                EvolutionState.RECORDED,
+                generation,
+                frontier_candidate_id,
+                {
+                    "candidate_count": len(decisions),
+                    "frontier_candidate_id": frontier_candidate_id,
+                },
+                now,
+            )
+
+    def create_attempt(
+        self,
+        experiment_id: str,
+        candidate_id: str,
+        evaluation_key: str,
+        role: EvaluationRole,
+    ) -> EvaluationAttempt:
+        attempt_id = f"attempt-{uuid.uuid4().hex}"
+        now = self._now()
+        with self._transaction():
+            experiment = self._connection.execute(
+                "SELECT config_json, state FROM experiments WHERE experiment_id = ?",
+                (experiment_id,),
+            ).fetchone()
+            if experiment is None:
+                raise KeyError(f"unknown experiment: {experiment_id}")
+            state = EvolutionState(str(experiment["state"]))
+            if state in {EvolutionState.COMPLETED, EvolutionState.FAILED}:
+                raise StoreIntegrityError("terminal experiments cannot start new attempts")
+            if role is EvaluationRole.SEALED:
+                raise StoreIntegrityError("sealed evaluation attempts are forbidden in M1")
+            candidate = self._connection.execute(
+                "SELECT experiment_id FROM candidates WHERE candidate_id = ?",
+                (candidate_id,),
+            ).fetchone()
+            if candidate is None or str(candidate["experiment_id"]) != experiment_id:
+                raise StoreIntegrityError("evaluation candidate must belong to its experiment")
+            config = ExperimentDefinition.model_validate_json(str(experiment["config_json"]))
+            attempt_count = self._connection.execute(
+                "SELECT COUNT(*) FROM evaluation_attempts WHERE experiment_id = ?",
+                (experiment_id,),
+            ).fetchone()
+            if attempt_count is not None and int(attempt_count[0]) >= config.budgets.max_attempts:
+                raise AttemptLimitExceeded(
+                    "max_attempts exhausted; every failed attempt and retry consumes one slot"
+                )
+            self._connection.execute(
+                """
+                INSERT INTO evaluation_attempts (
+                    attempt_id, experiment_id, candidate_id, evaluation_key, role, status,
+                    started_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    attempt_id,
+                    experiment_id,
+                    candidate_id,
+                    evaluation_key,
+                    role.value,
+                    AttemptStatus.RUNNING.value,
+                    now,
+                ),
+            )
+        return EvaluationAttempt(
+            attempt_id=attempt_id,
+            evaluation_key=evaluation_key,
+            role=role,
+            status=AttemptStatus.RUNNING,
+        )
+
+    def complete_attempt(
+        self,
+        attempt_id: str,
+        results: tuple[TaskResult, ...],
+    ) -> EvaluationAttempt:
+        if not results:
+            raise StoreIntegrityError("a completed evaluation attempt must include task results")
+        result_ids = [result.task_id for result in results]
+        if len(result_ids) != len(set(result_ids)):
+            raise StoreIntegrityError("evaluation attempt task IDs must be unique")
+        with self._transaction():
+            row = self._connection.execute(
+                "SELECT evaluation_key, role, status, task_results_json "
+                "FROM evaluation_attempts WHERE attempt_id = ?",
+                (attempt_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"unknown evaluation attempt: {attempt_id}")
+            role = EvaluationRole(str(row["role"]))
+            if any(result.role is not role for result in results):
+                raise StoreIntegrityError("attempt results do not match the attempt role")
+            current_status = AttemptStatus(str(row["status"]))
+            if current_status is AttemptStatus.COMPLETED:
+                stored_raw = cast(
+                    list[dict[str, object]],
+                    json.loads(str(row["task_results_json"])),
+                )
+                stored_results = tuple(TaskResult.model_validate(item) for item in stored_raw)
+                if stored_results != results:
+                    raise StoreIntegrityError(
+                        "a completed evaluation attempt cannot be replaced with other results"
+                    )
+                return EvaluationAttempt(
+                    attempt_id=attempt_id,
+                    evaluation_key=str(row["evaluation_key"]),
+                    role=role,
+                    status=AttemptStatus.COMPLETED,
+                    task_results=stored_results,
+                )
+            if current_status is not AttemptStatus.RUNNING:
+                raise StoreIntegrityError("only a running attempt can be completed")
+            cursor = self._connection.execute(
+                """
+                UPDATE evaluation_attempts
+                SET status = ?, task_results_json = ?, finished_at = ?
+                WHERE attempt_id = ? AND status = ?
+                """,
+                (
+                    AttemptStatus.COMPLETED.value,
+                    self._dump_json([result.model_dump(mode="json") for result in results]),
+                    self._now(),
+                    attempt_id,
+                    AttemptStatus.RUNNING.value,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise StoreIntegrityError("evaluation attempt completion lost its running lease")
+        return EvaluationAttempt(
+            attempt_id=attempt_id,
+            evaluation_key=str(row["evaluation_key"]),
+            role=role,
+            status=AttemptStatus.COMPLETED,
+            task_results=results,
+        )
+
+    def fail_attempt(self, attempt_id: str, error: str) -> None:
+        with self._transaction():
+            row = self._connection.execute(
+                "SELECT status, error FROM evaluation_attempts WHERE attempt_id = ?",
+                (attempt_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"unknown evaluation attempt: {attempt_id}")
+            status = AttemptStatus(str(row["status"]))
+            if status is AttemptStatus.FAILED and str(row["error"]) == error[:500]:
+                return
+            if status is not AttemptStatus.RUNNING:
+                raise StoreIntegrityError("only a running attempt can fail")
+            cursor = self._connection.execute(
+                """
+                UPDATE evaluation_attempts
+                SET status = ?, error = ?, finished_at = ?
+                WHERE attempt_id = ? AND status = ?
+                """,
+                (
+                    AttemptStatus.FAILED.value,
+                    error[:500],
+                    self._now(),
+                    attempt_id,
+                    AttemptStatus.RUNNING.value,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise StoreIntegrityError("evaluation attempt failure lost its running lease")
+
+    def recover_running_attempts(self, experiment_id: str) -> int:
+        now = self._now()
+        with self._transaction():
+            cursor = self._connection.execute(
+                """
+                UPDATE evaluation_attempts
+                SET status = ?, error = ?, finished_at = ?
+                WHERE experiment_id = ? AND status = ?
+                """,
+                (
+                    AttemptStatus.FAILED.value,
+                    "recovered after process interruption; safe retry required",
+                    now,
+                    experiment_id,
+                    AttemptStatus.RUNNING.value,
+                ),
+            )
+        return cursor.rowcount
+
+    def latest_completed_attempt(
+        self,
+        experiment_id: str,
+        evaluation_key: str,
+    ) -> EvaluationAttempt | None:
+        row = self._connection.execute(
+            """
+            SELECT * FROM evaluation_attempts
+            WHERE experiment_id = ? AND evaluation_key = ? AND status = ?
+            ORDER BY started_at DESC, attempt_id DESC LIMIT 1
+            """,
+            (experiment_id, evaluation_key, AttemptStatus.COMPLETED.value),
+        ).fetchone()
+        if row is None:
+            return None
+        raw_results = cast(
+            list[dict[str, object]],
+            json.loads(str(row["task_results_json"])) if row["task_results_json"] else [],
+        )
+        results = tuple(TaskResult.model_validate(item) for item in raw_results)
+        return EvaluationAttempt(
+            attempt_id=str(row["attempt_id"]),
+            evaluation_key=str(row["evaluation_key"]),
+            role=EvaluationRole(str(row["role"])),
+            status=AttemptStatus.COMPLETED,
+            task_results=results,
+        )
+
+    def count_attempts(self, experiment_id: str) -> int:
+        row = self._connection.execute(
+            "SELECT COUNT(*) FROM evaluation_attempts WHERE experiment_id = ?",
+            (experiment_id,),
+        ).fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def list_attempts(self, experiment_id: str) -> tuple[EvaluationAttempt, ...]:
+        rows = self._connection.execute(
+            "SELECT * FROM evaluation_attempts WHERE experiment_id = ? "
+            "ORDER BY started_at, attempt_id",
+            (experiment_id,),
+        ).fetchall()
+        attempts = []
+        for row in rows:
+            raw_results = cast(
+                list[dict[str, object]],
+                json.loads(str(row["task_results_json"])) if row["task_results_json"] else [],
+            )
+            attempts.append(
+                EvaluationAttempt(
+                    attempt_id=str(row["attempt_id"]),
+                    evaluation_key=str(row["evaluation_key"]),
+                    role=EvaluationRole(str(row["role"])),
+                    status=AttemptStatus(str(row["status"])),
+                    task_results=tuple(TaskResult.model_validate(item) for item in raw_results),
+                )
+            )
+        return tuple(attempts)
+
+    def find_certification(self, evaluation_key: str) -> StoredCertification | None:
+        row = self._connection.execute(
+            "SELECT evaluation_json, score, contract_digest FROM certified_evaluations "
+            "WHERE evaluation_key = ?",
+            (evaluation_key,),
+        ).fetchone()
+        if row is None:
+            return None
+        return StoredCertification(
+            evaluation=CertifiedEvaluation.model_validate_json(str(row["evaluation_json"])),
+            score=float(row["score"]),
+            contract_digest=str(row["contract_digest"]),
+        )
+
+    def certification_for_candidate(
+        self,
+        experiment_id: str,
+        candidate_id: str,
+        role: EvaluationRole,
+    ) -> StoredCertification | None:
+        row = self._connection.execute(
+            """
+            SELECT evaluation_json, score, contract_digest
+            FROM certified_evaluations
+            WHERE experiment_id = ? AND candidate_id = ? AND role = ?
+            ORDER BY created_at LIMIT 1
+            """,
+            (experiment_id, candidate_id, role.value),
+        ).fetchone()
+        if row is None:
+            return None
+        return StoredCertification(
+            evaluation=CertifiedEvaluation.model_validate_json(str(row["evaluation_json"])),
+            score=float(row["score"]),
+            contract_digest=str(row["contract_digest"]),
+        )
+
+    def insert_certification(
+        self,
+        experiment_id: str,
+        candidate_id: str,
+        candidate_tree_digest: str,
+        contract_digest: str,
+        score: float,
+        evaluation: CertifiedEvaluation,
+    ) -> tuple[StoredCertification, bool]:
+        with self._transaction():
+            existing_row = self._connection.execute(
+                "SELECT experiment_id, candidate_id, role, candidate_tree_digest, "
+                "contract_digest, evaluation_json, score FROM certified_evaluations "
+                "WHERE evaluation_key = ?",
+                (evaluation.evaluation_key,),
+            ).fetchone()
+            if existing_row is not None:
+                existing = StoredCertification(
+                    evaluation=CertifiedEvaluation.model_validate_json(
+                        str(existing_row["evaluation_json"])
+                    ),
+                    score=float(existing_row["score"]),
+                    contract_digest=str(existing_row["contract_digest"]),
+                )
+                if (
+                    str(existing_row["experiment_id"]) != experiment_id
+                    or str(existing_row["candidate_id"]) != candidate_id
+                    or str(existing_row["role"]) != evaluation.role.value
+                    or str(existing_row["candidate_tree_digest"]) != candidate_tree_digest
+                    or existing.contract_digest != contract_digest
+                    or existing.evaluation.receipt_digest != evaluation.receipt_digest
+                    or existing.score != score
+                ):
+                    raise StoreIntegrityError(
+                        "the same logical evaluation key produced a different certified result"
+                    )
+                return existing, False
+
+            attempt_row = self._connection.execute(
+                "SELECT experiment_id, candidate_id, evaluation_key, role, status, "
+                "task_results_json "
+                "FROM evaluation_attempts WHERE attempt_id = ?",
+                (evaluation.source_attempt_id,),
+            ).fetchone()
+            if attempt_row is None or str(attempt_row["status"]) != AttemptStatus.COMPLETED.value:
+                raise StoreIntegrityError("certification requires a completed source attempt")
+            if (
+                str(attempt_row["experiment_id"]) != experiment_id
+                or str(attempt_row["candidate_id"]) != candidate_id
+                or str(attempt_row["evaluation_key"]) != evaluation.evaluation_key
+                or str(attempt_row["role"]) != evaluation.role.value
+            ):
+                raise StoreIntegrityError("certification source does not match its candidate")
+            stored_results = tuple(
+                TaskResult.model_validate(item)
+                for item in cast(
+                    list[dict[str, object]],
+                    json.loads(str(attempt_row["task_results_json"])),
+                )
+            )
+            if stored_results != evaluation.task_results:
+                raise StoreIntegrityError(
+                    "certified results must match the completed source attempt"
+                )
+            expected_score = (
+                sum(result.outcome.value == "pass" for result in stored_results)
+                / len(stored_results)
+                if stored_results
+                else -1.0
+            )
+            if score != expected_score:
+                raise StoreIntegrityError("certified score does not match its task results")
+            expected_receipt = canonical_sha256(
+                {
+                    "receipt_version": 1,
+                    "evaluation_key": evaluation.evaluation_key,
+                    "task_results": [
+                        result.model_dump(mode="json") for result in evaluation.task_results
+                    ],
+                    "score": score,
+                }
+            )
+            if evaluation.receipt_digest != expected_receipt:
+                raise StoreIntegrityError("certification receipt digest does not match its results")
+            candidate_row = self._connection.execute(
+                "SELECT experiment_id, tree_digest FROM candidates WHERE candidate_id = ?",
+                (candidate_id,),
+            ).fetchone()
+            if (
+                candidate_row is None
+                or str(candidate_row["experiment_id"]) != experiment_id
+                or str(candidate_row["tree_digest"]) != candidate_tree_digest
+            ):
+                raise StoreIntegrityError(
+                    "certification candidate identity does not match its snapshot"
+                )
+            self._connection.execute(
+                """
+                INSERT INTO certified_evaluations (
+                    evaluation_key, experiment_id, candidate_id, source_attempt_id, role,
+                    candidate_tree_digest, contract_digest, score, evaluation_json,
+                    receipt_digest, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    evaluation.evaluation_key,
+                    experiment_id,
+                    candidate_id,
+                    evaluation.source_attempt_id,
+                    evaluation.role.value,
+                    candidate_tree_digest,
+                    contract_digest,
+                    score,
+                    self._dump_json(evaluation),
+                    evaluation.receipt_digest,
+                    self._now(),
+                ),
+            )
+        return (
+            StoredCertification(
+                evaluation=evaluation,
+                score=score,
+                contract_digest=contract_digest,
+            ),
+            True,
+        )
+
+    def list_certifications(self, experiment_id: str) -> tuple[StoredCertification, ...]:
+        rows = self._connection.execute(
+            "SELECT evaluation_json, score, contract_digest FROM certified_evaluations "
+            "WHERE experiment_id = ? ORDER BY created_at, evaluation_key",
+            (experiment_id,),
+        ).fetchall()
+        return tuple(
+            StoredCertification(
+                evaluation=CertifiedEvaluation.model_validate_json(str(row["evaluation_json"])),
+                score=float(row["score"]),
+                contract_digest=str(row["contract_digest"]),
+            )
+            for row in rows
+        )
+
+    def certification_count(self, experiment_id: str) -> int:
+        row = self._connection.execute(
+            "SELECT COUNT(*) FROM certified_evaluations WHERE experiment_id = ?",
+            (experiment_id,),
+        ).fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def list_events(self, experiment_id: str) -> tuple[StateEventView, ...]:
+        rows = self._connection.execute(
+            "SELECT * FROM state_events WHERE experiment_id = ? ORDER BY sequence",
+            (experiment_id,),
+        ).fetchall()
+        events = []
+        for row in rows:
+            payload = cast(
+                dict[str, str | int | float | bool | None],
+                json.loads(str(row["payload_json"])),
+            )
+            from_value = row["from_state"]
+            events.append(
+                StateEventView(
+                    sequence=int(row["sequence"]),
+                    trace_id=str(row["trace_id"]),
+                    from_state=EvolutionState(str(from_value)) if from_value else None,
+                    to_state=EvolutionState(str(row["to_state"])),
+                    generation=int(row["generation"]),
+                    candidate_id=str(row["candidate_id"]) if row["candidate_id"] else None,
+                    payload=payload,
+                    occurred_at=str(row["occurred_at"]),
+                )
+            )
+        return tuple(events)
+
+    def _insert_event(
+        self,
+        experiment_id: str,
+        from_state: EvolutionState | None,
+        to_state: EvolutionState,
+        generation: int,
+        candidate_id: str | None,
+        payload: dict[str, str | int | float | bool | None] | None,
+        occurred_at: str,
+    ) -> None:
+        self._connection.execute(
+            """
+            INSERT INTO state_events (
+                experiment_id, trace_id, from_state, to_state, generation, candidate_id,
+                payload_json, occurred_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                experiment_id,
+                f"trace-{experiment_id.removeprefix('experiment-')}",
+                from_state.value if from_state else None,
+                to_state.value,
+                generation,
+                candidate_id,
+                self._payload_json(payload),
+                occurred_at,
+            ),
+        )

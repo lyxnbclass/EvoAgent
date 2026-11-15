@@ -26,6 +26,7 @@ htmlcov/
 *.sqlite
 *.sqlite3
 *.sqlite-*
+.evoagent/
 *.pem
 *.key
 *.p8
