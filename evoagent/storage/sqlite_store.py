@@ -72,7 +72,7 @@ class StoredCertification:
 class SQLiteStore:
     """Single-process, single-writer SQLite store with immutable score receipts."""
 
-    _SCHEMA_VERSION = 3
+    _SCHEMA_VERSION = 4
 
     def __init__(self, database: str | Path) -> None:
         database_text = str(database)
@@ -106,7 +106,7 @@ class SQLiteStore:
         try:
             yield
             self._connection.commit()
-        except Exception:
+        except BaseException:
             self._connection.rollback()
             raise
 
@@ -212,7 +212,9 @@ class SQLiteStore:
                 COMMIT;
                 """
             )
-            self._seed_state_transitions()
+            version = 3
+        if version == 3:
+            self._install_write_guards()
             return
         if version != 0:
             raise StoreIntegrityError(f"no migration path for database schema version {version}")
@@ -385,9 +387,9 @@ class SQLiteStore:
             COMMIT;
             """
         )
-        self._seed_state_transitions()
+        self._install_write_guards()
 
-    def _seed_state_transitions(self) -> None:
+    def _install_write_guards(self) -> None:
         transitions = (
             (source.value, destination.value)
             for source, destinations in EVOLUTION_TRANSITIONS.items()
@@ -399,6 +401,51 @@ class SQLiteStore:
                 "VALUES (?, ?)",
                 transitions,
             )
+            self._connection.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS certified_evaluations_no_replace
+                BEFORE INSERT ON certified_evaluations
+                WHEN EXISTS (
+                    SELECT 1 FROM certified_evaluations
+                    WHERE evaluation_key = NEW.evaluation_key
+                       OR source_attempt_id = NEW.source_attempt_id
+                )
+                BEGIN
+                    SELECT RAISE(ABORT, 'certified evaluations are immutable');
+                END
+                """
+            )
+            self._connection.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS evaluation_attempts_no_replace
+                BEFORE INSERT ON evaluation_attempts
+                WHEN EXISTS (
+                    SELECT 1 FROM evaluation_attempts WHERE attempt_id = NEW.attempt_id
+                )
+                BEGIN
+                    SELECT RAISE(ABORT, 'evaluation attempts are append-only');
+                END
+                """
+            )
+            self._connection.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS experiment_resume_state_guard
+                BEFORE UPDATE OF state, resume_state ON experiments
+                WHEN (
+                    NEW.state = 'interrupted'
+                    AND NEW.resume_state IS NOT CASE OLD.state
+                        WHEN 'interrupted' THEN OLD.resume_state ELSE OLD.state END
+                )
+                OR (
+                    OLD.state = 'interrupted' AND NEW.state NOT IN ('interrupted', 'failed')
+                    AND NEW.state IS NOT OLD.resume_state
+                )
+                BEGIN
+                    SELECT RAISE(ABORT, 'recovery must use the saved resume state');
+                END
+                """
+            )
+            self._connection.execute("PRAGMA user_version = 4")
 
     @staticmethod
     def _now() -> str:
@@ -499,7 +546,8 @@ class SQLiteStore:
         now = self._now()
         with self._transaction():
             row = self._connection.execute(
-                "SELECT state, current_generation FROM experiments WHERE experiment_id = ?",
+                "SELECT state, current_generation, resume_state "
+                "FROM experiments WHERE experiment_id = ?",
                 (experiment_id,),
             ).fetchone()
             if row is None:
@@ -510,6 +558,11 @@ class SQLiteStore:
                 raise StoreIntegrityError(
                     f"illegal state transition {expected_state.value} -> {to_state.value}"
                 )
+            if expected_state is EvolutionState.INTERRUPTED and to_state is not (
+                EvolutionState.FAILED
+            ):
+                if row["resume_state"] != to_state.value:
+                    raise StoreIntegrityError("recovery must use the saved resume state")
             current_generation = int(row["current_generation"])
             if (
                 expected_state in {EvolutionState.BASELINING, EvolutionState.NEXT_GENERATION}
@@ -558,10 +611,8 @@ class SQLiteStore:
                 return
             if EvolutionState.INTERRUPTED not in EVOLUTION_TRANSITIONS[current]:
                 raise StoreIntegrityError(f"state {current.value} cannot be interrupted")
-            if resume_state not in EVOLUTION_TRANSITIONS[EvolutionState.INTERRUPTED]:
-                raise StoreIntegrityError(
-                    f"state {resume_state.value} cannot be resumed from interruption"
-                )
+            if resume_state is not current:
+                raise StoreIntegrityError("interruption must preserve the current state")
             self._connection.execute(
                 """
                 UPDATE experiments SET state = ?, resume_state = ?, updated_at = ?
@@ -1090,10 +1141,14 @@ class SQLiteStore:
     ) -> StoredCertification | None:
         row = self._connection.execute(
             """
-            SELECT evaluation_json, score, contract_digest
-            FROM certified_evaluations
-            WHERE experiment_id = ? AND candidate_id = ? AND role = ?
-            ORDER BY created_at LIMIT 1
+            SELECT result.evaluation_json, result.score, result.contract_digest
+            FROM candidates AS candidate
+            JOIN certified_evaluations AS result
+              ON result.experiment_id = candidate.experiment_id
+             AND result.candidate_tree_digest = candidate.tree_digest
+            WHERE candidate.experiment_id = ? AND candidate.candidate_id = ?
+              AND candidate.status != 'invalid' AND result.role = ?
+            ORDER BY result.created_at LIMIT 1
             """,
             (experiment_id, candidate_id, role.value),
         ).fetchone()

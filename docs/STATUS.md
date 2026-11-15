@@ -1,11 +1,11 @@
 # EvoAgent — 验收进度
 
-**当前结论：M1 验收通过（2026-11-13）。** M0 已验收并提交至 GitHub；M1 的确定性 Hill Climb、SQLite、CLI、恢复和隔离验收均已完成。本文件记录真实命令结果。M2 尚未开始。
+**当前结论：M1 最终审核通过（2026-11-15）。** M0 已验收并提交至 GitHub；M1 的确定性 Hill Climb、SQLite、CLI、恢复和隔离验收均已完成。本文件记录真实命令结果。M2 尚未开始。
 
 | 里程碑 | 状态 | 验收证据 |
 |---|---|---|
 | M0 | 验收通过 | pytest 15 项通过；Ruff、mypy、compileall 均通过 |
-| M1 | 验收通过 | 25 项测试通过；Ruff、MyPy、compileall 通过；DEMO 生成 Accepted/Rejected 版本；SQLite 中 5 个 attempt 和 5 条唯一认证结果；完成认证后恢复与进行中 attempt 的中断恢复均无重复收据 |
+| M1 | 验收通过 | 32 项测试通过。Ruff、MyPy、compileall、git diff --check 通过。DEMO 生成 Accepted/Rejected 版本，SQLite 中有 5 个 attempt 和 5 条唯一认证结果。 |
 | M2 | 未开始 | — |
 | M3 | 未开始 | — |
 | M4 | 未开始 | — |
@@ -43,32 +43,31 @@
 - 新增：evoagent/core/engine.py、evoagent/core/engine_contracts.py、evoagent/analysis.py、evoagent/strategies/hill_climb.py、evoagent/evaluation/fake.py、evoagent/storage/sqlite_store.py、evoagent/cli.py、evoagent/__main__.py，以及 engine/CLI 测试。
 - 更新：evoagent/core/config.py、evoagent/core/contracts.py、pyproject.toml、.gitignore、README.md 和本状态文档。
 - 状态机：INITIALIZED → BASELINING → ANALYZING → PROPOSING → VALIDATING → EVALUATING → DECIDING → RECORDED → NEXT_GENERATION，并支持 INTERRUPTED 恢复、FAILED 与 COMPLETED 终态。SQLite 状态事件带 run 级 trace ID。
-- 持久化：SQLite user_version=2 迁移，记录实验定义/检查点、候选快照、EvaluationAttempt、CertifiedEvaluation 和状态事件。认证表以逻辑 evaluation key 为主键；DB trigger 阻止认证结果更新/删除，并要求来源 attempt 已完成。key 由候选树摘要、冻结评测契约摘要、role、evaluation seed 和 experiment run scope 构成，不包含 attempt ID。
+- 持久化：SQLite schema v4，支持从 v1、v2、v3 迁移，记录实验定义/检查点、候选快照、EvaluationAttempt、CertifiedEvaluation 和状态事件。认证表以逻辑 evaluation key 为主键；DB trigger 阻止认证结果被更新、删除或通过 INSERT OR REPLACE 替换，并要求来源 attempt 已完成且与认证对应。相同候选树共用一条认证记录，两个候选均可查看已认证分数。key 由候选树摘要、冻结评测契约摘要、role、evaluation seed 和 experiment run scope 构成，不包含 attempt ID。
 - 策略与信任边界：Hill Climb 只有一个活动 frontier。StrategyContext 只含父版本的内容/身份、公开训练任务摘要和 train 结果；父版本的 Gate 分数/准入状态不会传入策略。策略不可访问数据集 fixture 标签；可信 fake evaluator 才读取 fixture 标签。Sealed 任务不评测。没有执行候选代码、shell 命令或 provider 请求。
 - 准入：仅当候选 Gate pass rate 严格高于当前 frontier 时晋升；确定性 DEMO 基线分数为 0.5，第一代候选为 1.0（Accepted），第二代候选为 0.0（Rejected）。这些是合成 fixture 行为，不代表实际编码性能提升。
 - 预算：max_attempts 计入所有角色评测 attempt，包括失败与重试。Hill Climb 配置至少需要 2 + max_generations × max_candidate_variants + max(0, max_generations − 1) 次，分别覆盖 train/gate baseline、每代所有候选的 Gate 评测和代际 train refresh。重试消耗额外剩余槽；下一次 attempt 前检查硬上限，预算用尽则失败关闭。多候选数受 max_candidate_variants 限定。
 - CLI：python -m evoagent demo、run、resume、list、show；CLI 与同一个 Engine/SQLite store 交互。
 
-## M1 实际命令与结果
+## M1 最终审核命令与结果
 
-环境：项目 .venv Python 3.14.6；pytest 8.4.2、Ruff 0.14.3、mypy 1.18.2。
+环境为 Linux、Python 3.12.14，使用 pyproject.toml 中固定的运行与开发依赖。审核以 GitHub `review/m1` 的提交 `3e08de7` 为起点，复跑原提交的 29 项测试后，在下述修复版本上重新验收。
 
 | 命令 | 结果 |
 |---|---|
-| .\.venv\Scripts\python.exe -m pytest -q | PASS — 25 passed |
-| .\.venv\Scripts\python.exe -m ruff check . | PASS — All checks passed |
-| .\.venv\Scripts\python.exe -m mypy evoagent | PASS — Success: no issues found in 17 source files |
-| .\.venv\Scripts\python.exe -m compileall -q evoagent | PASS — exit code 0，无错误输出 |
-| .\.venv\Scripts\python.exe -m evoagent demo --db .evoagent/m1-demo-final.sqlite3 | PASS — completed；3 个版本（baseline/Accepted/Rejected）、5 attempts、5 条认证结果，全部写入 SQLite；trace ID 写入状态事件 |
-| .\.venv\Scripts\python.exe -m evoagent show --experiment-id experiment-6c33f3f374e54f66acaea25c65990037 --db .evoagent/m1-demo.sqlite3 | PASS — 打开已有 v1 SQLite 文件时执行 v1→v2 trace ID 迁移，并从持久化记录显示结果 |
+| `python -m pytest -q` | PASS，32 passed |
+| `python -m ruff check .` | PASS，All checks passed |
+| `python -m mypy evoagent` | PASS，17 个源文件通过类型检查 |
+| `python -m compileall -q evoagent` | PASS，退出码 0 |
+| `git diff --check` | PASS，M0 基线至最终 M1 的完整差异无空白错误 |
+| `python -m evoagent demo --db .evoagent/m1-audit-final.sqlite3` | PASS，实验状态为 completed，5 个已完成 attempt 和 5 条唯一认证记录（3 条 Gate、2 条 Train），16 个状态事件共享一个 trace ID |
+| 对 DEMO 数据库执行 `PRAGMA integrity_check` 和 `PRAGMA foreign_key_check` | PASS，完整性检查结果为 ok，无外键错误 |
 
-开发过程中首次 pytest 有 1 项恢复测试断言写错，修正为按 baseline candidate 的 train/gate 来源 attempt 统计后通过；随后增加了在 attempt 执行中模拟进程退出的恢复测试，最终全量测试 25 项通过。首次 Ruff 检查发现导入顺序/格式问题，修复后通过。首次 MyPy 检查发现一个新辅助方法缺少返回类型，补充后 17 个源文件全部通过。未跳过验收检查。
+审核修复补齐了中断与恢复的检查点验证、认证及 attempt 的 SQLite 替换保护，以及同一候选树跨候选 ID 的认证读取。增加回归测试覆盖旧 schema 迁移后保留记录、错误状态跳转、重复提案共用认证，以及评测返回无效数据时正确结束 attempt。已有测试继续覆盖中断后复用认证、运行中 attempt 重试、Gate/Sealed 隔离和预算限制。
 
 ## Git 与范围边界
 
-M0 初始提交为 3efe2f814870ad493eef47c165f673e3e237d092；仓库分支为 main，remote origin 指向 https://github.com/lyxnbclass/EvoAgent.git。M1 开发期间未 commit 或 push。M1 SQLite DEMO 数据位于 .evoagent/，已加入 .gitignore；.venv、密钥文件、缓存和数据库文件继续被忽略。
-
-PRD 将 M0–M1 概括为确定性引擎/CLI 阶段，但 PLAN.md 明确将 Engine 和 CLI 排除在 M0 外；本次按 M0 的窄范围验收。M0 接受注册的 local-demo-v1 数据集，以满足 API_CONTRACT.md / QA_CHECKLIST.md 的未知数据集拒绝要求。
+M0 初始提交为 `3efe2f814870ad493eef47c165f673e3e237d092`，M1 实现提交为 `3e08de7`。M1 运行生成的 SQLite 文件在 Git 忽略的 `.evoagent/` 目录中。
 
 ## 下一里程碑（仅摘要）
 

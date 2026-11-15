@@ -581,6 +581,7 @@ class EvolutionEngine:
             )
             try:
                 results = self.evaluator.evaluate(candidate, tasks, role)
+                self._validate_task_results(tasks, results, role)
             except EvaluationExecutionError:
                 self.store.fail_attempt(
                     pending.attempt_id,
@@ -593,7 +594,9 @@ class EvolutionEngine:
                         "evaluation failed and max_attempts leaves no retry slot"
                     ) from None
                 continue
-            self._validate_task_results(tasks, results, role)
+            except Exception:
+                self.store.fail_attempt(pending.attempt_id, "invalid or failed evaluator result")
+                raise
             attempt = self.store.complete_attempt(pending.attempt_id, results)
 
         score = score_task_results(attempt.task_results)

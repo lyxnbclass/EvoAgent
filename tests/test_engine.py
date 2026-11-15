@@ -19,7 +19,12 @@ from evoagent.core.engine import (
     EvolutionEngine,
     SimulatedInterruption,
 )
-from evoagent.core.engine_contracts import CandidateVersion, EvolutionState, StrategyContext
+from evoagent.core.engine_contracts import (
+    CandidateProposal,
+    CandidateVersion,
+    EvolutionState,
+    StrategyContext,
+)
 from evoagent.evaluation.fake import (
     DeterministicFixtureEvaluator,
     EvaluationExecutionError,
@@ -37,6 +42,22 @@ class RecordingStrategy:
     def propose(self, context: StrategyContext):
         self.contexts.append(context)
         return self.delegate.propose(context)
+
+
+class DuplicateProposalStrategy:
+    def propose(self, context: StrategyContext) -> tuple[CandidateProposal, ...]:
+        proposal = HillClimbStrategy().propose(context)[0]
+        return proposal, proposal
+
+
+class InvalidResultEvaluator(DeterministicFixtureEvaluator):
+    def evaluate(
+        self,
+        candidate: CandidateVersion,
+        tasks: tuple[TaskFixture, ...],
+        role: EvaluationRole,
+    ) -> tuple[TaskResult, ...]:
+        return ()
 
 
 class SimulatedProcessDeath(BaseException):
@@ -285,7 +306,21 @@ class EvolutionEngineTests(unittest.TestCase):
                 EvolutionState.INITIALIZED,
                 EvolutionState.BASELINING,
             )
+            with self.assertRaises(StoreIntegrityError):
+                store.mark_interrupted(experiment_id, EvolutionState.DECIDING)
+            self.assertEqual(store.get_experiment(experiment_id).state, EvolutionState.BASELINING)
             store.mark_interrupted(experiment_id, EvolutionState.BASELINING)
+            with self.assertRaises(StoreIntegrityError):
+                store.transition(
+                    experiment_id,
+                    EvolutionState.INTERRUPTED,
+                    EvolutionState.DECIDING,
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                store._connection.execute(
+                    "UPDATE experiments SET state = 'deciding' WHERE experiment_id = ?",
+                    (experiment_id,),
+                )
             event_count = len(store.list_events(experiment_id))
             store.mark_interrupted(experiment_id, EvolutionState.BASELINING)
             self.assertEqual(len(store.list_events(experiment_id)), event_count)
@@ -311,6 +346,94 @@ class EvolutionEngineTests(unittest.TestCase):
                     "UPDATE evaluation_attempts SET task_results_json = '[]' WHERE attempt_id = ?",
                     (attempt.attempt_id,),
                 )
+
+    def test_migrations_preserve_and_protect_receipts(self) -> None:
+        for old_version in (1, 2, 3):
+            with self.subTest(old_version=old_version):
+                self._check_receipt_migration(old_version)
+
+    def _check_receipt_migration(self, old_version: int) -> None:
+        database = Path(self.temp_dir.name) / f"v{old_version}.sqlite3"
+        with SQLiteStore(database) as store:
+            engine = EvolutionEngine(store)
+            experiment_id = engine.create_experiment(demo_experiment())
+            engine.run(experiment_id)
+            certifications = store.list_certifications(experiment_id)
+            attempts = store.list_attempts(experiment_id)
+            events = store.list_events(experiment_id)
+            for trigger in (
+                "certified_evaluations_no_replace",
+                "evaluation_attempts_no_replace",
+                "experiment_resume_state_guard",
+            ):
+                store._connection.execute(f"DROP TRIGGER {trigger}")
+            if old_version < 3:
+                for trigger in (
+                    "experiment_state_transition_guard",
+                    "attempt_identity_immutable",
+                    "attempt_terminal_immutable",
+                    "attempt_no_delete",
+                    "attempt_status_transition_guard",
+                ):
+                    store._connection.execute(f"DROP TRIGGER {trigger}")
+                store._connection.execute("DROP TABLE allowed_state_transitions")
+            if old_version == 1:
+                store._connection.execute("DROP INDEX events_by_trace")
+                store._connection.execute("ALTER TABLE state_events DROP COLUMN trace_id")
+            store._connection.execute(f"PRAGMA user_version = {old_version}")
+
+        with SQLiteStore(database) as store:
+            self.assertEqual(store._connection.execute("PRAGMA user_version").fetchone()[0], 4)
+            # An ordinary SQLite connection does not enable recursive_triggers.
+            with sqlite3.connect(database) as direct_db:
+                for statement in (
+                    "UPDATE certified_evaluations SET score = 0.75",
+                    "DELETE FROM certified_evaluations",
+                    "INSERT OR REPLACE INTO certified_evaluations "
+                    "SELECT * FROM certified_evaluations LIMIT 1",
+                    "INSERT OR REPLACE INTO evaluation_attempts "
+                    "SELECT * FROM evaluation_attempts LIMIT 1",
+                ):
+                    with self.assertRaises(sqlite3.IntegrityError):
+                        direct_db.execute(statement)
+            self.assertEqual(store.list_certifications(experiment_id), certifications)
+            self.assertEqual(store.list_attempts(experiment_id), attempts)
+            self.assertEqual(store.list_events(experiment_id), events)
+
+    def test_identical_candidates_share_a_single_certification(self) -> None:
+        payload = demo_config_data()
+        payload["strategy_options"]["max_candidate_variants"] = 2
+        payload["budgets"]["max_attempts"] = 7
+        config = ExperimentDefinition.model_validate(payload)
+        with SQLiteStore(self.database) as store:
+            engine = EvolutionEngine(store, strategy=DuplicateProposalStrategy())
+            experiment_id = engine.create_experiment(config)
+            checkpoint = engine.run(experiment_id)
+            first, second = store.candidates_for_generation(experiment_id, 1)
+            first_gate = store.certification_for_candidate(
+                experiment_id, first.version.candidate_id, EvaluationRole.GATE
+            )
+            self.assertIsNotNone(first_gate)
+            self.assertEqual(
+                first_gate,
+                store.certification_for_candidate(
+                    experiment_id, second.version.candidate_id, EvaluationRole.GATE
+                ),
+            )
+            self.assertEqual(store.certification_count(experiment_id), 5)
+            self.assertEqual(store.count_attempts(experiment_id), 5)
+            self.assertEqual(checkpoint.frontier_candidate_id, second.version.candidate_id)
+
+    def test_invalid_result_closes_active_attempt_without_certifying(self) -> None:
+        with SQLiteStore(self.database) as store:
+            engine = EvolutionEngine(store, evaluator=InvalidResultEvaluator())
+            experiment_id = engine.create_experiment(demo_experiment())
+            with self.assertRaises(StoreIntegrityError):
+                engine.run(experiment_id)
+            self.assertEqual(store.get_experiment(experiment_id).state, EvolutionState.FAILED)
+            self.assertEqual(store.certification_count(experiment_id), 0)
+            attempts = store.list_attempts(experiment_id)
+            self.assertEqual([attempt.status.value for attempt in attempts], ["failed"])
 
     def test_evaluator_exception_text_is_not_written_to_attempts_or_events(self) -> None:
         with SQLiteStore(self.database) as store:
