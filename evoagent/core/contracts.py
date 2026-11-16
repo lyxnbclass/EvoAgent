@@ -74,10 +74,24 @@ class JobStatus(StrEnum):
 
 class CandidateStatus(StrEnum):
     PROPOSED = "proposed"
+    PROBED = "probed"
     INVALID = "invalid"
     EVALUATED = "evaluated"
     ACCEPTED = "accepted"
     REJECTED = "rejected"
+
+
+class TraceProvenance(StrEnum):
+    ENGINE = "engine"
+    STRATEGY = "strategy"
+    DETERMINISTIC_EVALUATOR = "deterministic_evaluator"
+
+
+class FailureCategory(StrEnum):
+    NONE = "none"
+    BEHAVIORAL_FAILURE = "behavioral_failure"
+    TIMEOUT = "timeout"
+    INFRASTRUCTURE_ERROR = "infrastructure_error"
 
 
 class TaskFixture(ContractModel):
@@ -229,7 +243,9 @@ class ExperimentDefinition(ContractModel):
             if train_task_count == 0:
                 raise ValueError("PPC requires at least one train-role fixture")
             minimum_attempts = (
-                1 + self.budgets.max_generations * (self.strategy_options.probe_count + 1)
+                2
+                + self.budgets.max_generations * (self.strategy_options.probe_count + 1)
+                + max(0, self.budgets.max_generations - 1)
             )
             if self.budgets.max_attempts < minimum_attempts:
                 raise ValueError(
@@ -375,15 +391,23 @@ class CertifiedEvaluation(ContractModel):
 class TraceEvent(ContractModel):
     event_id: Identifier
     task_id: Identifier | None = None
+    candidate_id: Identifier | None = None
+    source_attempt_id: Identifier | None = None
     stage_id: Identifier
     ordinal: int = Field(strict=True, ge=0)
     event_type: Identifier
+    provenance: TraceProvenance = TraceProvenance.ENGINE
     role: EvaluationRole | None = None
+    observed_fact: str | None = Field(default=None, max_length=240)
+    failure_category: FailureCategory | None = None
     observation_digest: Digest | None = None
     hypothesis_digest: Digest | None = None
     elapsed_ms: int | None = Field(default=None, strict=True, ge=0)
     input_tokens: int | None = Field(default=None, strict=True, ge=0)
     output_tokens: int | None = Field(default=None, strict=True, ge=0)
+    cost_usd: float | None = Field(default=None, ge=0.0)
+    evidence_refs: tuple[Identifier, ...] = ()
+    lesson_ids: tuple[Identifier, ...] = ()
 
 
 class Job(ContractModel):

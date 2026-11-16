@@ -97,6 +97,10 @@ class ConfigValidationTests(unittest.TestCase):
         underspecified_ppc["strategy_options"]["probe_count"] = 1
         insufficient_ppc_budget = demo_config_data("ppc")
         insufficient_ppc_budget["budgets"]["max_attempts"] = 6
+        nearly_sufficient_ppc_budget = demo_config_data("ppc")
+        nearly_sufficient_ppc_budget["budgets"]["max_attempts"] = 8
+        sufficient_ppc_budget = demo_config_data("ppc")
+        sufficient_ppc_budget["budgets"]["max_attempts"] = 9
         no_ppc_train_tasks = demo_config_data("ppc")
         no_ppc_train_tasks["dataset"]["tasks"][0]["role"] = "gate"
 
@@ -106,11 +110,14 @@ class ConfigValidationTests(unittest.TestCase):
             sealed_role,
             underspecified_ppc,
             insufficient_ppc_budget,
+            nearly_sufficient_ppc_budget,
             no_ppc_train_tasks,
         ):
             with self.subTest(payload=payload):
                 with self.assertRaises(ValidationError):
                     ExperimentDefinition.model_validate(payload)
+
+        ExperimentDefinition.model_validate(sufficient_ppc_budget)
 
     def test_hill_climb_candidate_variants_are_reserved_in_attempt_budget(self) -> None:
         under_budget = demo_config_data()

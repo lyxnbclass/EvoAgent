@@ -349,7 +349,7 @@ class EvolutionEngineTests(unittest.TestCase):
                 )
 
     def test_migrations_preserve_and_protect_receipts(self) -> None:
-        for old_version in (1, 2, 3, 4, 5):
+        for old_version in (1, 2, 3, 4, 5, 6, 7):
             with self.subTest(old_version=old_version):
                 self._check_receipt_migration(old_version)
 
@@ -362,20 +362,46 @@ class EvolutionEngineTests(unittest.TestCase):
             certifications = store.list_certifications(experiment_id)
             attempts = store.list_attempts(experiment_id)
             events = store.list_events(experiment_id)
-            for trigger in (
-                "final_candidate_freeze_insert_guard",
-                "final_candidate_freeze_no_replace",
-                "final_candidate_freeze_no_update",
-                "final_candidate_freeze_no_delete",
-                "frozen_candidate_must_remain_accepted",
-                "sealed_authorization_insert_guard",
-                "sealed_authorization_no_replace",
-                "sealed_authorization_no_update",
-                "sealed_authorization_no_delete",
-            ):
-                store._connection.execute(f"DROP TRIGGER {trigger}")
-            store._connection.execute("DROP TABLE sealed_assessment_authorizations")
-            store._connection.execute("DROP TABLE final_candidate_freezes")
+            if old_version <= 5:
+                for trigger in (
+                    "final_candidate_freeze_insert_guard",
+                    "final_candidate_freeze_no_replace",
+                    "final_candidate_freeze_no_update",
+                    "final_candidate_freeze_no_delete",
+                    "frozen_candidate_must_remain_accepted",
+                    "sealed_authorization_insert_guard",
+                    "sealed_authorization_no_replace",
+                    "sealed_authorization_no_update",
+                    "sealed_authorization_no_delete",
+                ):
+                    store._connection.execute(f"DROP TRIGGER {trigger}")
+                store._connection.execute("DROP TABLE sealed_assessment_authorizations")
+                store._connection.execute("DROP TABLE final_candidate_freezes")
+            ppc_triggers = (
+                "lesson_evidence_insert_guard",
+                "lesson_evidence_no_replace",
+                "lesson_evidence_no_update",
+                "lesson_evidence_no_delete",
+                "lesson_insert_guard",
+                "lesson_no_replace",
+                "lesson_no_update",
+                "lesson_no_delete",
+                "ppc_probe_insert_guard",
+                "ppc_probe_no_replace",
+                "ppc_probe_no_update",
+                "ppc_probe_no_delete",
+                "trace_event_insert_guard",
+                "trace_event_no_replace",
+                "trace_event_no_update",
+                "trace_event_no_delete",
+            )
+            if old_version <= 6:
+                for trigger in ppc_triggers:
+                    store._connection.execute(f"DROP TRIGGER {trigger}")
+                for table in ("lesson_evidence", "lessons", "ppc_probe_results", "trace_events"):
+                    store._connection.execute(f"DROP TABLE {table}")
+            else:
+                store._connection.execute("ALTER TABLE trace_events DROP COLUMN task_id")
             if old_version < 4:
                 for trigger in (
                     "certified_evaluations_no_replace",
@@ -408,7 +434,7 @@ class EvolutionEngineTests(unittest.TestCase):
             store._connection.execute(f"PRAGMA user_version = {old_version}")
 
         with SQLiteStore(database) as store:
-            self.assertEqual(store._connection.execute("PRAGMA user_version").fetchone()[0], 6)
+            self.assertEqual(store._connection.execute("PRAGMA user_version").fetchone()[0], 8)
             self.assertIsNotNone(
                 store._connection.execute(
                     "SELECT name FROM sqlite_master WHERE type='table' "

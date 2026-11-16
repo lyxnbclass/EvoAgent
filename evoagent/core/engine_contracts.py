@@ -12,6 +12,7 @@ from evoagent.core.contracts import (
     ContractModel,
     Digest,
     EvaluationRole,
+    FailureCategory,
     Identifier,
     TaskOutcome,
     TaskResult,
@@ -24,6 +25,8 @@ class EvolutionState(StrEnum):
     BASELINING = "baselining"
     ANALYZING = "analyzing"
     PROPOSING = "proposing"
+    PROBING = "probing"
+    COMPOSING = "composing"
     VALIDATING = "validating"
     EVALUATING = "evaluating"
     DECIDING = "deciding"
@@ -43,6 +46,17 @@ EVOLUTION_TRANSITIONS: dict[EvolutionState, frozenset[EvolutionState]] = {
         {EvolutionState.PROPOSING, EvolutionState.INTERRUPTED, EvolutionState.FAILED}
     ),
     EvolutionState.PROPOSING: frozenset(
+        {
+            EvolutionState.PROBING,
+            EvolutionState.VALIDATING,
+            EvolutionState.INTERRUPTED,
+            EvolutionState.FAILED,
+        }
+    ),
+    EvolutionState.PROBING: frozenset(
+        {EvolutionState.COMPOSING, EvolutionState.INTERRUPTED, EvolutionState.FAILED}
+    ),
+    EvolutionState.COMPOSING: frozenset(
         {EvolutionState.VALIDATING, EvolutionState.INTERRUPTED, EvolutionState.FAILED}
     ),
     EvolutionState.VALIDATING: frozenset(
@@ -65,6 +79,8 @@ EVOLUTION_TRANSITIONS: dict[EvolutionState, frozenset[EvolutionState]] = {
             EvolutionState.BASELINING,
             EvolutionState.ANALYZING,
             EvolutionState.PROPOSING,
+            EvolutionState.PROBING,
+            EvolutionState.COMPOSING,
             EvolutionState.VALIDATING,
             EvolutionState.EVALUATING,
             EvolutionState.DECIDING,
@@ -205,6 +221,54 @@ class StrategyParent(ContractModel):
     files: tuple[CandidateFile, ...] = Field(min_length=1)
 
 
+class FailureClassification(ContractModel):
+    task_id: Identifier
+    role: EvaluationRole
+    outcome: TaskOutcome
+    category: FailureCategory
+    observed_fact: str = Field(min_length=1, max_length=240)
+
+
+class TrainLesson(ContractModel):
+    lesson_id: Identifier
+    source_generation: int = Field(strict=True, ge=1)
+    source_role: Literal[EvaluationRole.TRAIN] = EvaluationRole.TRAIN
+    recommended_behavior: FixtureBehavior
+    observation_summary: str = Field(min_length=1, max_length=240)
+    task_ids: tuple[Identifier, ...] = Field(min_length=1)
+    evidence_trace_ids: tuple[Identifier, ...] = Field(min_length=1)
+
+
+class PPCProbeEvidence(ContractModel):
+    probe_index: int = Field(strict=True, ge=1)
+    candidate_id: Identifier
+    attempt_id: Identifier
+    role: Literal[EvaluationRole.TRAIN] = EvaluationRole.TRAIN
+    behavior: FixtureBehavior
+    score: float = Field(ge=0.0, le=1.0)
+    task_results: tuple[TaskResult, ...] = Field(min_length=1)
+    trace_event_ids: tuple[Identifier, ...] = Field(min_length=1)
+    elapsed_ms: int | None = Field(default=None, strict=True, ge=0)
+
+    @model_validator(mode="after")
+    def validate_train_evidence(self) -> PPCProbeEvidence:
+        if any(result.role is not EvaluationRole.TRAIN for result in self.task_results):
+            raise ValueError("PPC probe evidence must contain train results only")
+        if len({result.task_id for result in self.task_results}) != len(self.task_results):
+            raise ValueError("PPC probe task results must have unique task IDs")
+        return self
+
+    @property
+    def lesson_summary(self) -> str:
+        """Render the lesson conclusion directly from persisted probe outcomes."""
+        pass_count = sum(result.outcome is TaskOutcome.PASS for result in self.task_results)
+        return (
+            f"Train probe {self.probe_index} ({self.behavior.value}) passed "
+            f"{pass_count}/{len(self.task_results)} tasks under the recorded "
+            "pass-fraction comparison."
+        )
+
+
 class StrategyContext(ContractModel):
     """The complete optimizer input; it deliberately has no gate or sealed labels."""
 
@@ -214,6 +278,7 @@ class StrategyContext(ContractModel):
     mutable_paths: tuple[str, ...] = Field(min_length=1)
     max_candidate_variants: int = Field(strict=True, ge=1, le=10)
     run_seed: int = Field(strict=True, ge=0, le=2_147_483_647)
+    train_lessons: tuple[TrainLesson, ...] = ()
 
 
 class CandidateDecision(ContractModel):

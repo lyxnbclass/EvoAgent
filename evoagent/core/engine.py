@@ -1,4 +1,4 @@
-"""Explicit, resumable deterministic Hill Climb state machine."""
+"""Persistent deterministic evolution state machine with Hill Climb and PPC."""
 
 from __future__ import annotations
 
@@ -6,9 +6,10 @@ import hashlib
 import os
 import tempfile
 from pathlib import Path
-from typing import Any
+from time import perf_counter
+from typing import Any, cast
 
-from evoagent.analysis import analyze_training_feedback
+from evoagent.analysis import analyze_training_feedback, classify_task_failure
 from evoagent.core.config import (
     build_frozen_evaluation_contract,
     build_run_manifest,
@@ -18,9 +19,12 @@ from evoagent.core.contracts import (
     CertifiedEvaluation,
     EvaluationRole,
     ExperimentDefinition,
+    PPCOptions,
     StrategyId,
     TaskFixture,
     TaskResult,
+    TraceEvent,
+    TraceProvenance,
 )
 from evoagent.core.engine_contracts import (
     EVOLUTION_TRANSITIONS,
@@ -30,11 +34,17 @@ from evoagent.core.engine_contracts import (
     CandidateVersion,
     EvolutionState,
     FixtureBehavior,
+    PPCProbeEvidence,
     StrategyContext,
     StrategyParent,
     TrainingFeedback,
+    TrainLesson,
 )
-from evoagent.core.hashing import canonical_sha256, run_manifest_hash, score_comparability_key
+from evoagent.core.hashing import (
+    canonical_sha256,
+    run_manifest_hash,
+    score_comparability_key,
+)
 from evoagent.core.mutation import default_candidate_file_path, validate_candidate_changes
 from evoagent.evaluation.fake import (
     DeterministicFixtureEvaluator,
@@ -44,12 +54,14 @@ from evoagent.evaluation.fake import (
 from evoagent.evaluation.splits import FrozenDatasetSplits
 from evoagent.storage.candidate_git import CandidateGitStore
 from evoagent.storage.sqlite_store import (
+    CandidateRecord,
     ExperimentCheckpoint,
     SQLiteStore,
     StoredCertification,
     StoreIntegrityError,
 )
 from evoagent.strategies.hill_climb import HillClimbStrategy, OptimizationStrategy
+from evoagent.strategies.ppc import PPCStrategy
 
 
 class EvolutionEngineError(RuntimeError):
@@ -57,7 +69,7 @@ class EvolutionEngineError(RuntimeError):
 
 
 class UnsupportedStrategyError(EvolutionEngineError):
-    """M1 intentionally supports the Hill Climb strategy only."""
+    """The configured strategy does not match an implemented strategy path."""
 
 
 class AttemptBudgetExceeded(EvolutionEngineError):
@@ -100,7 +112,7 @@ def _fits_windows_git_paths(root: Path) -> bool:
 
 
 class EvolutionEngine:
-    """Run one persistent, single-frontier Hill Climb experiment."""
+    """Run one persistent, single-frontier Hill Climb or PPC experiment."""
 
     def __init__(
         self,
@@ -111,7 +123,7 @@ class EvolutionEngine:
         candidate_repository_root: str | Path | None = None,
     ) -> None:
         self.store = store
-        self.strategy = strategy or HillClimbStrategy()
+        self.strategy = strategy
         self.evaluator = evaluator or DeterministicFixtureEvaluator()
         self._temporary_candidate_root: tempfile.TemporaryDirectory[str] | None = None
         if candidate_repository_root is not None:
@@ -126,7 +138,7 @@ class EvolutionEngine:
         self.candidate_git = CandidateGitStore(candidate_root)
 
     def create_experiment(self, config: ExperimentDefinition) -> str:
-        self._require_hill_climb(config)
+        self._require_supported_strategy(config)
         manifest = build_run_manifest(config)
         return self.store.create_experiment(
             config,
@@ -166,7 +178,7 @@ class EvolutionEngine:
 
     def _prepare_run(self, experiment_id: str) -> ExperimentCheckpoint:
         checkpoint = self.store.get_experiment(experiment_id)
-        self._require_hill_climb(checkpoint.config)
+        self._require_supported_strategy(checkpoint.config)
         if checkpoint.state is EvolutionState.FAILED:
             raise EvolutionEngineError(checkpoint.last_error or "experiment has failed")
         if checkpoint.state is EvolutionState.COMPLETED:
@@ -214,7 +226,13 @@ class EvolutionEngine:
         elif state is EvolutionState.ANALYZING:
             self._process_analysis(checkpoint)
         elif state is EvolutionState.PROPOSING:
-            self._propose(checkpoint)
+            destination = self._propose(checkpoint)
+            self._transition(checkpoint, destination)
+        elif state is EvolutionState.PROBING:
+            self._probe(checkpoint)
+            self._transition(checkpoint, EvolutionState.COMPOSING)
+        elif state is EvolutionState.COMPOSING:
+            self._compose(checkpoint)
             self._transition(checkpoint, EvolutionState.VALIDATING)
         elif state is EvolutionState.VALIDATING:
             self._validate_candidates(checkpoint)
@@ -388,9 +406,19 @@ class EvolutionEngine:
         if checkpoint.frontier_candidate_id is None:
             raise StoreIntegrityError("frontier checkpoint is missing")
         options = checkpoint.config.strategy_options
-        max_variants = getattr(options, "max_candidate_variants", 0)
+        if checkpoint.config.strategy_id is StrategyId.PPC:
+            if not isinstance(options, PPCOptions):
+                raise UnsupportedStrategyError("PPC probe budget is unavailable")
+            max_variants = options.probe_count
+            train_lessons = self.store.list_train_lessons(
+                checkpoint.experiment_id,
+                before_generation=checkpoint.current_generation,
+            )
+        else:
+            max_variants = getattr(options, "max_candidate_variants", 0)
+            train_lessons = ()
         if max_variants < 1:
-            raise UnsupportedStrategyError("Hill Climb candidate budget is unavailable")
+            raise UnsupportedStrategyError("strategy candidate budget is unavailable")
         parent = self.store.get_candidate(checkpoint.frontier_candidate_id).version
         return StrategyContext(
             generation=checkpoint.current_generation,
@@ -404,20 +432,25 @@ class EvolutionEngine:
             mutable_paths=checkpoint.config.mutable_paths,
             max_candidate_variants=max_variants,
             run_seed=checkpoint.config.run_seed,
+            train_lessons=train_lessons,
         )
 
-    def _propose(self, checkpoint: ExperimentCheckpoint) -> None:
+    def _propose(self, checkpoint: ExperimentCheckpoint) -> EvolutionState:
         generation = checkpoint.current_generation
         context = self._strategy_context(checkpoint)
-        proposals = self.strategy.propose(context)
+        strategy = self._strategy_for(checkpoint.config)
+        proposals = strategy.propose(context)
         if not proposals:
             raise EvolutionEngineError("strategy produced no candidate proposals")
         if len(proposals) > context.max_candidate_variants:
-            raise EvolutionEngineError("strategy exceeded max_candidate_variants")
+            raise EvolutionEngineError("strategy exceeded its configured proposal budget")
+        if checkpoint.config.strategy_id is StrategyId.PPC and len(proposals) < 2:
+            raise EvolutionEngineError("PPC must propose at least two Train probes per generation")
         candidate_ids = []
         run_suffix = checkpoint.experiment_id.removeprefix("experiment-")
         for index, proposal in enumerate(proposals, start=1):
-            candidate_id = f"candidate-{run_suffix}-g{generation}-v{index}"
+            suffix = f"p{index}" if checkpoint.config.strategy_id is StrategyId.PPC else f"v{index}"
+            candidate_id = f"candidate-{run_suffix}-g{generation}-{suffix}"
             version = CandidateVersion(
                 candidate_id=candidate_id,
                 parent_candidate_id=context.parent.candidate_id,
@@ -427,19 +460,323 @@ class EvolutionEngine:
                 fixture_behavior=proposal.fixture_behavior,
                 status=CandidateStatus.PROPOSED,
             )
+            if checkpoint.config.strategy_id is StrategyId.PPC:
+                parent = self.store.get_candidate(context.parent.candidate_id).version
+                self._validate_candidate(parent, version, checkpoint.config.mutable_paths)
             self.store.add_candidate(checkpoint.experiment_id, version)
+            if checkpoint.config.strategy_id is StrategyId.PPC:
+                self._ensure_candidate_snapshot(checkpoint, version)
             candidate_ids.append(candidate_id)
         self.store.save_current_candidate_ids(checkpoint.experiment_id, tuple(candidate_ids))
+        if checkpoint.config.strategy_id is StrategyId.PPC:
+            lesson_ids = tuple(lesson.lesson_id for lesson in context.train_lessons)
+            evidence_refs = tuple(
+                trace_id
+                for lesson in context.train_lessons
+                for trace_id in lesson.evidence_trace_ids
+            )
+            events = tuple(
+                TraceEvent(
+                    event_id=(
+                        f"trace-{run_suffix}-g{generation}-p{index}-proposed"
+                    ),
+                    candidate_id=candidate_id,
+                    stage_id="ppc-propose",
+                    ordinal=0,
+                    event_type="probe_proposed",
+                    provenance=TraceProvenance.STRATEGY,
+                    role=EvaluationRole.TRAIN,
+                    observed_fact=(
+                        f"PPC proposed Train-only behavioral probe {index}."
+                    ),
+                    observation_digest=self.store.get_candidate(candidate_id).version.tree_digest,
+                    evidence_refs=evidence_refs,
+                    lesson_ids=lesson_ids,
+                )
+                for index, candidate_id in enumerate(candidate_ids, start=1)
+            )
+            self.store.save_trace_events(checkpoint.experiment_id, generation, events)
+            return EvolutionState.PROBING
+        return EvolutionState.VALIDATING
+
+    def _probe(self, checkpoint: ExperimentCheckpoint) -> None:
+        if checkpoint.config.strategy_id is not StrategyId.PPC:
+            raise StoreIntegrityError("only PPC runs may enter the probing state")
+        for probe_index, candidate_id in enumerate(checkpoint.current_candidate_ids, start=1):
+            existing = self.store.ppc_probe_result(
+                checkpoint.experiment_id,
+                checkpoint.current_generation,
+                probe_index,
+            )
+            if existing is not None:
+                if existing.candidate_id != candidate_id:
+                    raise StoreIntegrityError("PPC probe checkpoint points to another candidate")
+                continue
+            candidate = self.store.get_candidate(candidate_id).version
+            if candidate.generation != checkpoint.current_generation:
+                raise StoreIntegrityError(
+                    "PPC probe candidate does not match the active generation"
+                )
+            evidence = self._evaluate_train_probe(checkpoint, candidate, probe_index)
+            self.store.save_ppc_probe_result(checkpoint.experiment_id, evidence)
+
+    def _evaluate_train_probe(
+        self,
+        checkpoint: ExperimentCheckpoint,
+        candidate: CandidateVersion,
+        probe_index: int,
+    ) -> PPCProbeEvidence:
+        tasks = self._tasks_for_role(checkpoint.config, EvaluationRole.TRAIN)
+        if not tasks:
+            raise EvolutionEngineError("PPC train probe has no configured train tasks")
+        evaluation_key = self._evaluation_key(checkpoint, candidate, EvaluationRole.TRAIN)
+        attempt = self.store.latest_completed_attempt(checkpoint.experiment_id, evaluation_key)
+        elapsed_ms: int | None = None
+        while attempt is None:
+            self._ensure_attempt_budget(checkpoint)
+            pending = self.store.create_attempt(
+                checkpoint.experiment_id,
+                candidate.candidate_id,
+                evaluation_key,
+                EvaluationRole.TRAIN,
+            )
+            started = perf_counter()
+            try:
+                results = self.evaluator.evaluate(candidate, tasks, EvaluationRole.TRAIN)
+                self._validate_task_results(tasks, results, EvaluationRole.TRAIN)
+            except EvaluationExecutionError:
+                self.store.fail_attempt(
+                    pending.attempt_id,
+                    "retryable deterministic train probe failure",
+                )
+                if self.store.count_attempts(checkpoint.experiment_id) >= (
+                    checkpoint.config.budgets.max_attempts
+                ):
+                    raise AttemptBudgetExceeded(
+                        "train probe failed and max_attempts leaves no retry slot"
+                    ) from None
+                continue
+            except Exception:
+                self.store.fail_attempt(pending.attempt_id, "invalid or failed train probe result")
+                raise
+            elapsed_ms = max(0, int((perf_counter() - started) * 1000))
+            attempt = self.store.complete_attempt(pending.attempt_id, results)
+
+        classifications = tuple(classify_task_failure(result) for result in attempt.task_results)
+        run_suffix = checkpoint.experiment_id.removeprefix("experiment-")
+        task_events = tuple(
+            TraceEvent(
+                event_id=(
+                    f"trace-{run_suffix}-g{checkpoint.current_generation}-p{probe_index}-"
+                    f"task-{canonical_sha256(result.task_id).removeprefix('sha256:')[:12]}"
+                ),
+                task_id=result.task_id,
+                candidate_id=candidate.candidate_id,
+                source_attempt_id=attempt.attempt_id,
+                stage_id="ppc-probe",
+                ordinal=0,
+                event_type="task_observed",
+                provenance=TraceProvenance.DETERMINISTIC_EVALUATOR,
+                role=EvaluationRole.TRAIN,
+                observed_fact=classification.observed_fact,
+                failure_category=classification.category,
+                observation_digest=canonical_sha256(result.model_dump(mode="json")),
+                elapsed_ms=(
+                    max(0, int(result.wall_seconds * 1000))
+                    if result.wall_seconds is not None
+                    else None
+                ),
+                input_tokens=result.input_tokens,
+                output_tokens=result.output_tokens,
+                cost_usd=result.cost_usd,
+            )
+            for result, classification in zip(attempt.task_results, classifications, strict=True)
+        )
+        aggregate_event_id = (
+            f"trace-{run_suffix}-g{checkpoint.current_generation}-p{probe_index}-completed"
+        )
+        if elapsed_ms is None:
+            previous_trace = self.store.get_trace_event(aggregate_event_id)
+            if previous_trace is not None:
+                elapsed_ms = previous_trace.elapsed_ms
+        pass_count = sum(result.outcome.value == "pass" for result in attempt.task_results)
+        aggregate_event = TraceEvent(
+            event_id=aggregate_event_id,
+            candidate_id=candidate.candidate_id,
+            source_attempt_id=attempt.attempt_id,
+            stage_id="ppc-probe",
+            ordinal=0,
+            event_type="probe_completed",
+            provenance=TraceProvenance.DETERMINISTIC_EVALUATOR,
+            role=EvaluationRole.TRAIN,
+            observed_fact=(
+                f"Train probe recorded {pass_count}/"
+                f"{len(attempt.task_results)} passing tasks."
+            ),
+            observation_digest=canonical_sha256(
+                [result.model_dump(mode="json") for result in attempt.task_results]
+            ),
+            elapsed_ms=elapsed_ms,
+            input_tokens=self._sum_tokens_if_measured(
+                tuple(result.input_tokens for result in attempt.task_results)
+            ),
+            output_tokens=self._sum_tokens_if_measured(
+                tuple(result.output_tokens for result in attempt.task_results)
+            ),
+            cost_usd=self._sum_costs_if_measured(
+                tuple(result.cost_usd for result in attempt.task_results)
+            ),
+            evidence_refs=tuple(event.event_id for event in task_events),
+        )
+        events = self.store.save_trace_events(
+            checkpoint.experiment_id,
+            checkpoint.current_generation,
+            (*task_events, aggregate_event),
+        )
+        score = score_task_results(attempt.task_results)
+        return PPCProbeEvidence(
+            probe_index=probe_index,
+            candidate_id=candidate.candidate_id,
+            attempt_id=attempt.attempt_id,
+            behavior=candidate.fixture_behavior,
+            score=score,
+            task_results=attempt.task_results,
+            trace_event_ids=tuple(event.event_id for event in events),
+            elapsed_ms=elapsed_ms,
+        )
+
+    def _compose(self, checkpoint: ExperimentCheckpoint) -> None:
+        if checkpoint.config.strategy_id is not StrategyId.PPC:
+            raise StoreIntegrityError("only PPC runs may enter the composing state")
+        context = self._strategy_context(checkpoint)
+        evidence = self.store.ppc_probe_results(
+            checkpoint.experiment_id,
+            checkpoint.current_generation,
+        )
+        if len(evidence) != context.max_candidate_variants:
+            raise StoreIntegrityError("PPC composition requires every configured Train probe")
+        probe_candidates = tuple(
+            self.store.get_candidate(item.candidate_id).version for item in evidence
+        )
+        proposal = self._ppc_strategy_for(checkpoint.config).compose(
+            context,
+            evidence,
+            probe_candidates,
+        )
+        if checkpoint.frontier_candidate_id is None:
+            raise StoreIntegrityError("PPC composition has no parent frontier")
+        parent = self.store.get_candidate(checkpoint.frontier_candidate_id).version
+        run_suffix = checkpoint.experiment_id.removeprefix("experiment-")
+        candidate_id = f"candidate-{run_suffix}-g{checkpoint.current_generation}-composed"
+        composed = CandidateVersion(
+            candidate_id=candidate_id,
+            parent_candidate_id=parent.candidate_id,
+            generation=checkpoint.current_generation,
+            tree_digest=self._tree_digest(proposal.files, proposal.fixture_behavior),
+            files=proposal.files,
+            fixture_behavior=proposal.fixture_behavior,
+            status=CandidateStatus.PROPOSED,
+        )
+        self.store.add_candidate(checkpoint.experiment_id, composed)
+        self._validate_candidate(parent, composed, checkpoint.config.mutable_paths)
+        self._ensure_candidate_snapshot(checkpoint, composed)
+
+        winner = max(evidence, key=lambda item: (item.score, -item.probe_index))
+        all_probe_refs = tuple(
+            trace_id for item in evidence for trace_id in item.trace_event_ids
+        )
+        lesson_ids = tuple(lesson.lesson_id for lesson in context.train_lessons)
+        compare_event = TraceEvent(
+            event_id=f"trace-{run_suffix}-g{checkpoint.current_generation}-compare",
+            candidate_id=composed.candidate_id,
+            stage_id="ppc-compare",
+            ordinal=0,
+            event_type="behavior_comparison",
+            provenance=TraceProvenance.STRATEGY,
+            role=EvaluationRole.TRAIN,
+            observed_fact=(
+                f"Train-only pass-fraction comparison selected probe {winner.probe_index} "
+                f"({winner.score:.3f}) from {len(evidence)} probes."
+            ),
+            observation_digest=canonical_sha256(
+                [
+                    {
+                        "probe_index": item.probe_index,
+                        "candidate_id": item.candidate_id,
+                        "behavior": item.behavior.value,
+                        "train_score": item.score,
+                    }
+                    for item in evidence
+                ]
+            ),
+            evidence_refs=all_probe_refs,
+            lesson_ids=lesson_ids,
+        )
+        saved_comparison = self.store.save_trace_events(
+            checkpoint.experiment_id,
+            checkpoint.current_generation,
+            (compare_event,),
+        )[0]
+        composition_event = TraceEvent(
+            event_id=f"trace-{run_suffix}-g{checkpoint.current_generation}-composed",
+            candidate_id=composed.candidate_id,
+            stage_id="ppc-compose",
+            ordinal=0,
+            event_type="candidate_composed",
+            provenance=TraceProvenance.STRATEGY,
+            role=EvaluationRole.TRAIN,
+            observed_fact=f"Composed a new harness from selected Train probe {winner.probe_index}.",
+            observation_digest=composed.tree_digest,
+            evidence_refs=(saved_comparison.event_id, *winner.trace_event_ids),
+            lesson_ids=lesson_ids,
+        )
+        self.store.save_trace_events(
+            checkpoint.experiment_id,
+            checkpoint.current_generation,
+            (composition_event,),
+        )[0]
+        task_trace_ids = tuple(
+            event.event_id
+            for event in self.store.trace_events_for_generation(
+                checkpoint.experiment_id,
+                checkpoint.current_generation,
+            )
+            if event.candidate_id == winner.candidate_id
+            and event.event_type == "task_observed"
+        )
+        lesson = TrainLesson(
+            lesson_id=f"lesson-{run_suffix}-g{checkpoint.current_generation}",
+            source_generation=checkpoint.current_generation,
+            recommended_behavior=winner.behavior,
+            observation_summary=winner.lesson_summary,
+            task_ids=tuple(result.task_id for result in winner.task_results),
+            evidence_trace_ids=task_trace_ids,
+        )
+        self.store.save_train_lesson(checkpoint.experiment_id, lesson)
+        self.store.save_current_candidate_ids(checkpoint.experiment_id, (candidate_id,))
+
+    def _current_candidate_records(
+        self,
+        checkpoint: ExperimentCheckpoint,
+    ) -> tuple[CandidateRecord, ...]:
+        if not checkpoint.current_candidate_ids:
+            raise StoreIntegrityError("active generation has no candidate checkpoint")
+        records = tuple(
+            self.store.get_candidate(candidate_id)
+            for candidate_id in checkpoint.current_candidate_ids
+        )
+        if any(
+            record.version.generation != checkpoint.current_generation for record in records
+        ):
+            raise StoreIntegrityError("active candidate checkpoint has a stale generation")
+        return records
 
     def _validate_candidates(self, checkpoint: ExperimentCheckpoint) -> None:
         if checkpoint.frontier_candidate_id is None:
             raise StoreIntegrityError("cannot validate candidates without an active frontier")
         parent = self.store.get_candidate(checkpoint.frontier_candidate_id).version
         allowed = checkpoint.config.mutable_paths
-        for record in self.store.candidates_for_generation(
-            checkpoint.experiment_id,
-            checkpoint.current_generation,
-        ):
+        for record in self._current_candidate_records(checkpoint):
             candidate = record.version
             if candidate.status is CandidateStatus.INVALID:
                 continue
@@ -481,10 +818,7 @@ class EvolutionEngine:
         created_certifications: int,
     ) -> int:
         created = 0
-        records = self.store.candidates_for_generation(
-            checkpoint.experiment_id,
-            checkpoint.current_generation,
-        )
+        records = self._current_candidate_records(checkpoint)
         for record in records:
             if record.version.status is CandidateStatus.INVALID:
                 continue
@@ -513,10 +847,7 @@ class EvolutionEngine:
         if parent_certification is None:
             raise StoreIntegrityError("active parent has no certified gate score")
 
-        records = self.store.candidates_for_generation(
-            checkpoint.experiment_id,
-            checkpoint.current_generation,
-        )
+        records = self._current_candidate_records(checkpoint)
         eligible = [
             record
             for record in records
@@ -679,28 +1010,14 @@ class EvolutionEngine:
             raise EvolutionEngineError(f"no {role.value} fixture tasks are configured")
         contract = build_frozen_evaluation_contract(checkpoint.config, role=role)
         contract_digest = canonical_sha256(contract)
-        evaluation_key = canonical_sha256(
-            {
-                "evaluation_key_version": 1,
-                "candidate_tree_digest": candidate.tree_digest,
-                "evaluation_contract_digest": contract_digest,
-                "role": role.value,
-                "replicate_seed": checkpoint.config.evaluation.evaluation_seed,
-                "run_scope": checkpoint.experiment_id,
-            }
-        )
+        evaluation_key = self._evaluation_key(checkpoint, candidate, role)
         existing = self.store.find_certification(evaluation_key)
         if existing is not None:
             return existing, False
 
         attempt = self.store.latest_completed_attempt(checkpoint.experiment_id, evaluation_key)
         while attempt is None:
-            if self.store.count_attempts(checkpoint.experiment_id) >= (
-                checkpoint.config.budgets.max_attempts
-            ):
-                raise AttemptBudgetExceeded(
-                    "max_attempts exhausted; every failed attempt and retry consumes one slot"
-                )
+            self._ensure_attempt_budget(checkpoint)
             pending = self.store.create_attempt(
                 checkpoint.experiment_id,
                 candidate.candidate_id,
@@ -774,11 +1091,68 @@ class EvolutionEngine:
             payload=payload,
         )
 
-    def _require_hill_climb(self, config: ExperimentDefinition) -> None:
-        if config.strategy_id is not StrategyId.HILL_CLIMB:
-            raise UnsupportedStrategyError("M1 implements deterministic Hill Climb only")
+    def _strategy_for(self, config: ExperimentDefinition) -> OptimizationStrategy:
+        if self.strategy is not None:
+            return self.strategy
+        if config.strategy_id is StrategyId.PPC:
+            return PPCStrategy()
+        return HillClimbStrategy()
+
+    def _ppc_strategy_for(self, config: ExperimentDefinition) -> PPCStrategy:
+        strategy = self._strategy_for(config)
+        if config.strategy_id is not StrategyId.PPC or not callable(
+            getattr(strategy, "compose", None)
+        ):
+            raise UnsupportedStrategyError("PPC strategy must implement propose and compose")
+        return cast(PPCStrategy, strategy)
+
+    def _require_supported_strategy(self, config: ExperimentDefinition) -> None:
         if not any(task.role is EvaluationRole.TRAIN for task in config.dataset.tasks):
-            raise UnsupportedStrategyError("M1 Hill Climb requires at least one train fixture")
+            raise UnsupportedStrategyError("M3 strategies require at least one train fixture")
+        if (
+            config.strategy_id is StrategyId.PPC
+            and self.strategy is not None
+            and not callable(getattr(self.strategy, "compose", None))
+        ):
+            raise UnsupportedStrategyError("PPC strategy must implement propose and compose")
+
+    def _evaluation_key(
+        self,
+        checkpoint: ExperimentCheckpoint,
+        candidate: CandidateVersion,
+        role: EvaluationRole,
+    ) -> str:
+        contract = build_frozen_evaluation_contract(checkpoint.config, role=role)
+        return canonical_sha256(
+            {
+                "evaluation_key_version": 1,
+                "candidate_tree_digest": candidate.tree_digest,
+                "evaluation_contract_digest": canonical_sha256(contract),
+                "role": role.value,
+                "replicate_seed": checkpoint.config.evaluation.evaluation_seed,
+                "run_scope": checkpoint.experiment_id,
+            }
+        )
+
+    def _ensure_attempt_budget(self, checkpoint: ExperimentCheckpoint) -> None:
+        if self.store.count_attempts(checkpoint.experiment_id) >= (
+            checkpoint.config.budgets.max_attempts
+        ):
+            raise AttemptBudgetExceeded(
+                "max_attempts exhausted; every failed attempt and retry consumes one slot"
+            )
+
+    @staticmethod
+    def _sum_tokens_if_measured(values: tuple[int | None, ...]) -> int | None:
+        if not values or any(value is None for value in values):
+            return None
+        return sum(cast(tuple[int, ...], values))
+
+    @staticmethod
+    def _sum_costs_if_measured(values: tuple[float | None, ...]) -> float | None:
+        if not values or any(value is None for value in values):
+            return None
+        return sum(cast(tuple[float, ...], values))
 
     @staticmethod
     def _validate_task_results(
