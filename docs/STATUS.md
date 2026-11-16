@@ -1,13 +1,13 @@
 # EvoAgent — 验收进度
 
-**当前结论：M2 验收通过（2026-11-16）。** M0、M1、M2 均已验收。Codex 默认沙箱无法访问本机 Docker npipe；在获准的本机执行上下文中，Codex 成功连接 Docker Desktop 并运行固定无害 fixture，隔离检查全部通过，容器已清理。真实 Windows symlink 因 `WinError 1314` 无法创建；确定性 symlink 拒绝测试和直接覆盖 reparse-point 分支的测试通过，真实 junction 在提升权限后通过。PLAN.md 与 QA_CHECKLIST.md 要求安全负向测试和 symlink traversal fail-closed，没有要求测试环境必须具备创建真实 symlink 的权限，因此该 OS 权限限制不阻断 M2 结项；它作为集成测试限制保留记录。
+**当前结论：M3 lesson 持久化隔离修复及复测通过（2026-11-16）。** M0、M1、M2、M3 均已验收。M3 全量 pytest 为 64 passed、2 skipped；跳过项是当前 Windows 权限无法创建真实 symlink/junction 的 M2 测试。M3 仅使用确定性 fixture，没有运行模型生成代码、用户任务代码或真实模型调用。DEMO 指标是合成行为，不代表真实编码性能提升。
 
 | 里程碑 | 状态 | 验收证据 |
 |---|---|---|
 | M0 | 验收通过 | pytest 15 项通过；Ruff、mypy、compileall 均通过 |
 | M1 | 验收通过 | 32 项测试通过。Ruff、MyPy、compileall、git diff --check 通过。DEMO 生成 Accepted/Rejected 版本，SQLite 中有 5 个 attempt 和 5 条唯一认证结果。 |
 | M2 | 验收通过 | 全量 pytest 58 passed、2 skipped；Ruff、MyPy、compileall、diff 检查通过。固定容器 smoke 退出码 0，隔离报告通过，清理后无容器残留。真实 symlink 创建受 Windows 权限限制，确定性拒绝测试通过；真实 junction 在提升权限测试中通过。 |
-| M3 | 未开始 | — |
+| M3 | 验收通过 | 修复 lesson 必须由匹配的已完成 Train probe attempt 支持，且在读取策略上下文前重验。全量 pytest 64 passed、2 skipped；Ruff、MyPy、compileall、diff 检查通过。独立新库 DEMO：4 个 Train 探针、2 次 Compose、9 个 attempt、5 条唯一认证；两处恢复断点均通过。 |
 | M4 | 未开始 | — |
 | M5a | 未开始 | — |
 | M5b | 未开始 | — |
@@ -100,7 +100,34 @@
 - **Reparse point：** 自动化测试直接覆盖 `FILE_ATTRIBUTE_REPARSE_POINT` 分支并通过。真实 symlink 与 junction 分开记录：symlink 因 `WinError 1314` 在默认及提升权限执行中均未能创建，故为跳过；junction 默认权限下因 `Access is denied` 跳过，提升权限后实际创建并通过。PLAN.md 的 M2 Gate 要求安全负向测试；QA_CHECKLIST.md 要求 symlink traversal fail-closed。仓库测试已确定性验证 symlink 拒绝分支，并直接验证 Windows reparse-point 分支，真实 junction 也验证通过。两份验收文档没有把“必须能创建真实 symlink”列为结项门槛，因此这一权限限制已披露但不阻断 M2 结项。
 - **M1 回归：** 全量测试通过 v4→v5→v6 迁移与既有收据保留、认证幂等、中断恢复、Hill Climb frontier 保持；实际 CLI DEMO 完成 5 个 attempt 并写入 5 条唯一认证记录。
 
-**M2 最终结论：** 代码复审通过；固定 fixture 容器 smoke 已在 Codex 可连接本机 Docker 引擎的获准执行上下文中通过，隔离属性与清理结果均有实际证据，M2 整体验收通过。真实 symlink 因 Windows `WinError 1314` 未能执行，作为环境限制记录；确定性 symlink/reparse-point 拒绝测试通过，真实 junction 提升权限后通过。M2 未执行真实 LLM、外部 benchmark、PPC 或任何用户/模型生成命令。M3 尚未开始。
+**M2 最终结论：** 代码复审通过；固定 fixture 容器 smoke 已在 Codex 可连接本机 Docker 引擎的获准执行上下文中通过，隔离属性与清理结果均有实际证据，M2 整体验收通过。真实 symlink 因 Windows `WinError 1314` 未能执行，作为环境限制记录；确定性 symlink/reparse-point 拒绝测试通过，真实 junction 提升权限后通过。M2 未执行真实 LLM、外部 benchmark 或任何用户/模型生成命令；M3 的 PPC 验证继续使用确定性 fixtures。
+
+## M3 实现与验收
+
+- **结构化轨迹：** 新增持久化 `TraceEvent` 记录，包含阶段、任务/候选/attempt 身份、来源 provenance、事实分类、证据摘要、耗时，以及可空的 token/cost。未知 usage 保持 `null`，CLI 显示 `N/A`。确定性失败分类把 pass、behavioral failure、timeout、infrastructure error 映射为事实，不生成假设。
+- **PPC 状态流：** Engine 在 `PROPOSING → PROBING → COMPOSING → VALIDATING → EVALUATING` 中持久化每个阶段。每代依据 `probe_count`（范围 2–10）生成 Train 探针；执行前验证变更白名单并保存 M2 Git 快照。探针使用 Train 评测 attempt，记录行为与结果比较，探针本身不接受 Gate 认证。Compose 只产生一个新 Harness 候选，之后复用原有 `_certify` 冻结 Gate 评分与不可变收据路径。
+- **Lesson 持久化隔离修复：** `PPCProbeEvidence.lesson_summary` 从探针结果生成摘要。`save_trace_events` 按实验冻结配置确认 task ID 属于 Train，并要求执行轨迹引用已完成的 Train attempt；attempt、候选及轨迹的实验、候选、代次必须匹配，任务结果必须覆盖冻结 Train 集合。逐任务轨迹中的结果摘要、失败分类、事实和用量也要与 attempt 结果一致。没有 attempt 的提案/流程事件可以保存，但不能充当执行证据。`save_train_lesson` 从通过验证的 probe 中重新选胜者并校验 lesson 的结论、摘要、任务和证据轨迹；`list_train_lessons` 读取时再次验证，无效历史 lesson 不进入策略上下文。
+- **恢复与 schema：** 回归测试覆盖 probe 已落库后和 lesson 已落库后中断；恢复跳过已完成 probe、保持单条 lesson 与认证。该修复没有新增 SQLite schema 版本；M3 使用的 schema v8 迁移测试将旧 schema v1–v7 升级，并核对已有认证、attempt 与状态事件保留不变。
+- **隔离与认证验证：** 回归测试拒绝 Gate/Sealed task 被误标 Train、缺失 attempt、错配实验/候选/代次、伪造任务结果摘要、伪造 lesson 摘要/结论，以及将提案事件用作 lesson 证据；也验证合法 Train lesson 保存、读回并被下一代复用。策略上下文、轨迹和 lesson 不含 Gate/Sealed task ID 或标签；只有 Compose 候选进入与 Hill Climb 共用的冻结 Gate 认证路径。Hill Climb 与 PPC 使用同一冻结评估契约时，`score_comparability_key` 相同。
+- **有/无 lesson 对照：** 在相同第二代输入下，带 lesson 的探针行为顺序为 `improve → regress`，去掉 lesson 后为 `regress → improve`；第一条候选文件内容也不同。差异由已验证 lesson 改变提案顺序和候选内容标记产生。
+- **独立 M3 DEMO：** `.evoagent/m3-fix-acceptance-venv-20261116.sqlite3`，实验 `experiment-7751a96c03f54d1db1867000397dfaa0` 完成。每代 2 个 Train probe，共 4 个；2 个 Compose；attempt 为 6 个 Train + 3 个 Gate；认证为 2 个 Train + 3 个 Gate，按 evaluation key 共 5 条唯一记录。两条 lesson 的证据分别回指同实验、同候选、同代次的已完成 Train attempt；第二代两个提案都记录读取第一代 lesson。SQLite `integrity_check=ok`。DEMO 未报告 token/cost，显示为 `N/A`；分数是确定性 fixture 行为，不是实际性能结论。
+
+### M3 实际验证命令与结果
+
+环境：Windows、仓库 `.venv`、Python 3.14.6。
+
+| 命令 | 结果 |
+|---|---|
+| `\.venv\Scripts\python.exe -m pytest -q -rs` | PASS — 64 passed、2 skipped，524.19 秒。跳过项：真实 symlink 创建返回 `[WinError 1314]`；junction 创建返回 `Access is denied`。确定性 symlink 拒绝及 reparse-point 测试通过。 |
+| `\.venv\Scripts\python.exe -m ruff check .` | PASS — All checks passed |
+| `\.venv\Scripts\python.exe -m mypy evoagent` | PASS — 24 个源文件无类型问题 |
+| `\.venv\Scripts\python.exe -m compileall -q evoagent tests` | PASS — 退出码 0，覆盖新增策略与测试文件 |
+| `git -c core.fsmonitor=false diff --check` + 未跟踪 Python 文件尾随空白扫描 | PASS — 跟踪 diff 无空白错误；新增 `evoagent/strategies/ppc.py`、`tests/test_ppc.py` 无尾随空白 |
+| `\.venv\Scripts\python.exe -m evoagent ppc-demo --db .evoagent\m3-prepush-verification-20261116.sqlite3` | PASS — 两代完成，4 个 Train 探针、2 条 lesson（第二代两次提案复用 lesson）、9 个 attempt、5 条认证结果；usage 为 `N/A`。 |
+
+**系统临时目录复现记录：** 在 `%TEMP%\evoagent-m3-tmp-repro-75efd89e5d8c4a7c8beb22a4d499e4d5\ppc-demo.sqlite3` 执行时，候选 Git 仓库 `git init` 失败；原始错误为 `CandidateSnapshotError: Git candidate snapshot operation was rejected`（`evoagent/storage/candidate_git.py:677`，退出码 1），同类系统临时路径再次运行可复现。之后读取失败库还出现 `sqlite3.OperationalError: unable to open database file`，因此不采信该库的计数。改用上表仓库支持路径后 DEMO 成功；当前限制仅记录为本机系统临时目录路径下的 Git 初始化失败，未推断其更底层原因。
+
+**M3 结论：** PLAN.md 的 M3 Gate 已验证，lesson 持久化来源隔离修复及恢复验证通过。M3 使用确定性 harness-level Propose–Probe–Compose；本轮没有实现 M4 正则化、资源预算强制，也没有实现 API/Web/Worker 或真实模型执行。Windows 无法创建真实 symlink/junction 的限制已如实披露，确定性安全拒绝用例通过。
 
 ## Git 与范围边界
 
@@ -108,4 +135,4 @@ M0 初始提交为 `3efe2f814870ad493eef47c165f673e3e237d092`，M1 最终验收�
 
 ## 后续里程碑（仅摘要）
 
-M3 尚未开始。M2 未运行真实 LLM、外部 benchmark、PPC 或任何用户/模型生成命令；Web/API 仍按计划留在 M5。
+M3 已验收。尚未开始 M4；M2/M3 未运行真实 LLM、外部 benchmark 或任何用户/模型生成命令；Web/API 仍按计划留在 M5。本轮停留在 `feat/m3-ppc-strategy`，未暂存或提交。

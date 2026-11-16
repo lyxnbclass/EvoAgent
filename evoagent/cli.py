@@ -12,8 +12,9 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from evoagent.core.config import ConfigLoadError, load_config
-from evoagent.core.contracts import EvaluationMode, EvaluationRole
+from evoagent.core.contracts import EvaluationMode, EvaluationRole, ExperimentDefinition, StrategyId
 from evoagent.core.engine import EvolutionEngine, EvolutionEngineError
+from evoagent.fixtures import demo_experiment
 from evoagent.runtime.sandbox import DockerSandbox, SandboxError
 from evoagent.storage.sqlite_store import SQLiteStore, StoreIntegrityError
 
@@ -37,6 +38,12 @@ def _parser() -> argparse.ArgumentParser:
     demo = commands.add_parser("demo", help="create and run the deterministic demo config")
     demo.add_argument("--config", type=Path, default=_default_demo_config())
     demo.add_argument("--db", type=Path, default=_DEFAULT_DATABASE)
+
+    ppc_demo = commands.add_parser(
+        "ppc-demo",
+        help="run the deterministic M3 Propose–Probe–Compose fixture",
+    )
+    ppc_demo.add_argument("--db", type=Path, default=_DEFAULT_DATABASE)
 
     run = commands.add_parser("run", help="create and run an experiment from YAML")
     run.add_argument("--config", type=Path, required=True)
@@ -68,6 +75,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command in {"demo", "run"}:
             return _create_and_run(args)
+        if args.command == "ppc-demo":
+            return _create_and_run_config(demo_experiment(StrategyId.PPC), args.db)
         if args.command == "resume":
             return _resume(args)
         if args.command == "list":
@@ -94,8 +103,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def _create_and_run(args: argparse.Namespace) -> int:
     config = load_config(args.config)
-    with SQLiteStore(args.db) as store:
+    return _create_and_run_config(config, args.db)
+
+
+def _create_and_run_config(config: ExperimentDefinition, database: Path) -> int:
+    with SQLiteStore(database) as store:
         engine = EvolutionEngine(store)
+        # The CLI constructs only validated DEMO experiment definitions.
         experiment_id = engine.create_experiment(config)
         print(f"Experiment: {experiment_id}")
         checkpoint = engine.run(experiment_id)
@@ -168,14 +182,58 @@ def _print_summary(store: SQLiteStore, experiment_id: str) -> None:
                 for result in candidate_certification.evaluation.task_results
             )
             print(f"    gate: {outcomes}")
+    probes = tuple(
+        evidence
+        for generation in range(1, checkpoint.current_generation + 1)
+        for evidence in store.ppc_probe_results(experiment_id, generation)
+    )
+    if probes:
+        print(f"PPC Train probes: {len(probes)}")
+        for evidence in probes:
+            print(
+                f"  generation={store.get_candidate(evidence.candidate_id).version.generation} "
+                f"probe={evidence.probe_index} behavior={evidence.behavior.value} "
+                f"train_pass_rate={evidence.score:.3f} "
+                f"elapsed_ms={'N/A' if evidence.elapsed_ms is None else evidence.elapsed_ms} "
+                f"tokens=N/A cost=N/A"
+            )
+        lessons = store.list_train_lessons(experiment_id)
+        reused = sum(
+            event.event_type == "probe_proposed" and bool(event.lesson_ids)
+            for event in store.list_trace_events(experiment_id)
+        )
+        print(
+            f"Train lessons: {len(lessons)}; later-generation probe proposals "
+            f"using lessons: {reused}"
+        )
+        for lesson in lessons:
+            print(
+                f"  {lesson.lesson_id}: behavior={lesson.recommended_behavior.value}; "
+                f"generation={lesson.source_generation}; evidence={len(lesson.evidence_trace_ids)} "
+                f"train trace events"
+            )
+        print("Structured Train trace:")
+        for event in store.list_trace_events(experiment_id):
+            usage = (
+                f"input_tokens={event.input_tokens if event.input_tokens is not None else 'N/A'} "
+                f"output_tokens="
+                f"{event.output_tokens if event.output_tokens is not None else 'N/A'} "
+                f"cost_usd={event.cost_usd if event.cost_usd is not None else 'N/A'}"
+            )
+            print(
+                f"  {event.event_id}: stage={event.stage_id} provenance={event.provenance.value} "
+                f"role={event.role.value if event.role else 'N/A'} "
+                f"elapsed_ms={event.elapsed_ms if event.elapsed_ms is not None else 'N/A'} "
+                f"{usage}"
+            )
     if checkpoint.last_error:
         print(f"Failure: {checkpoint.last_error}")
     print("State events:")
-    for event in store.list_events(experiment_id):
+    for state_event in store.list_events(experiment_id):
         print(
-            f"  {event.sequence} [{event.trace_id}]: "
-            f"{event.from_state.value if event.from_state else '-'}"
-            f" -> {event.to_state.value} (generation {event.generation})"
+            f"  {state_event.sequence} [{state_event.trace_id}]: "
+            f"{state_event.from_state.value if state_event.from_state else '-'}"
+            f" -> {state_event.to_state.value} (generation {state_event.generation})"
         )
 
 

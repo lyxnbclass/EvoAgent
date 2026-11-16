@@ -1,4 +1,4 @@
-"""Transactional SQLite repository for M1 experiments and evaluation receipts."""
+"""Transactional SQLite repository for evolution experiments and immutable evidence."""
 
 from __future__ import annotations
 
@@ -12,8 +12,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
+from evoagent.analysis import classify_task_failure
 from evoagent.core.contracts import (
     AttemptStatus,
     CandidateStatus,
@@ -21,7 +22,11 @@ from evoagent.core.contracts import (
     EvaluationAttempt,
     EvaluationRole,
     ExperimentDefinition,
+    PPCOptions,
+    StrategyId,
     TaskResult,
+    TraceEvent,
+    TraceProvenance,
 )
 from evoagent.core.engine_contracts import (
     EVOLUTION_TRANSITIONS,
@@ -30,14 +35,16 @@ from evoagent.core.engine_contracts import (
     CandidateVersion,
     EvolutionState,
     FinalCandidateFreezeRecord,
+    PPCProbeEvidence,
     SealedEvaluationAuthorizationRecord,
     StateEventView,
+    TrainLesson,
 )
 from evoagent.core.hashing import canonical_sha256
 
 
 class StoreIntegrityError(RuntimeError):
-    """Raised when persisted records violate an M1 immutability invariant."""
+    """Raised when persisted records violate an integrity or immutability invariant."""
 
 
 class AttemptLimitExceeded(StoreIntegrityError):
@@ -75,7 +82,7 @@ class StoredCertification:
 class SQLiteStore:
     """Single-process, single-writer SQLite store with immutable score receipts."""
 
-    _SCHEMA_VERSION = 6
+    _SCHEMA_VERSION = 8
 
     def __init__(self, database: str | Path) -> None:
         database_text = str(database)
@@ -226,6 +233,12 @@ class SQLiteStore:
             version = 5
         if version == 5:
             self._install_sealed_assessment_schema()
+            version = 6
+        if version == 6:
+            self._install_ppc_schema()
+            return
+        if version == 7:
+            self._upgrade_ppc_trace_task_ids()
             return
         if version != 0:
             raise StoreIntegrityError(f"no migration path for database schema version {version}")
@@ -401,6 +414,233 @@ class SQLiteStore:
         self._install_write_guards()
         self._install_candidate_git_schema()
         self._install_sealed_assessment_schema()
+        self._install_ppc_schema()
+
+    def _install_ppc_schema(self) -> None:
+        self._connection.executescript(
+            """
+            BEGIN IMMEDIATE;
+            CREATE TABLE IF NOT EXISTS trace_events (
+                event_id TEXT PRIMARY KEY,
+                experiment_id TEXT NOT NULL REFERENCES experiments(experiment_id),
+                generation INTEGER NOT NULL CHECK(generation > 0),
+                candidate_id TEXT NOT NULL REFERENCES candidates(candidate_id),
+                task_id TEXT,
+                source_attempt_id TEXT REFERENCES evaluation_attempts(attempt_id),
+                role TEXT NOT NULL CHECK(role = 'train'),
+                ordinal INTEGER NOT NULL CHECK(ordinal >= 0),
+                event_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE (experiment_id, ordinal)
+            );
+            CREATE INDEX IF NOT EXISTS trace_events_by_experiment_generation
+                ON trace_events(experiment_id, generation, ordinal);
+            CREATE TRIGGER IF NOT EXISTS trace_event_insert_guard
+            BEFORE INSERT ON trace_events
+            WHEN NOT EXISTS (
+                SELECT 1 FROM candidates c
+                WHERE c.candidate_id = NEW.candidate_id
+                  AND c.experiment_id = NEW.experiment_id
+                  AND c.generation = NEW.generation
+            )
+            OR (
+                NEW.source_attempt_id IS NOT NULL
+                AND NOT EXISTS (
+                    SELECT 1 FROM evaluation_attempts a
+                    WHERE a.attempt_id = NEW.source_attempt_id
+                      AND a.experiment_id = NEW.experiment_id
+                      AND a.candidate_id = NEW.candidate_id
+                      AND a.role = 'train'
+                )
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'trace event must reference matching train evidence');
+            END;
+            CREATE TRIGGER IF NOT EXISTS trace_event_no_replace
+            BEFORE INSERT ON trace_events
+            WHEN EXISTS (SELECT 1 FROM trace_events WHERE event_id = NEW.event_id)
+            BEGIN
+                SELECT RAISE(ABORT, 'trace events are append-only');
+            END;
+            CREATE TRIGGER IF NOT EXISTS trace_event_no_update
+            BEFORE UPDATE ON trace_events
+            BEGIN
+                SELECT RAISE(ABORT, 'trace events are immutable');
+            END;
+            CREATE TRIGGER IF NOT EXISTS trace_event_no_delete
+            BEFORE DELETE ON trace_events
+            BEGIN
+                SELECT RAISE(ABORT, 'trace events are immutable');
+            END;
+            CREATE TABLE IF NOT EXISTS ppc_probe_results (
+                experiment_id TEXT NOT NULL REFERENCES experiments(experiment_id),
+                generation INTEGER NOT NULL CHECK(generation > 0),
+                probe_index INTEGER NOT NULL CHECK(probe_index > 0),
+                candidate_id TEXT NOT NULL REFERENCES candidates(candidate_id),
+                attempt_id TEXT NOT NULL UNIQUE REFERENCES evaluation_attempts(attempt_id),
+                role TEXT NOT NULL CHECK(role = 'train'),
+                score REAL NOT NULL CHECK(score >= 0.0 AND score <= 1.0),
+                evidence_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (experiment_id, generation, probe_index),
+                UNIQUE (experiment_id, generation, candidate_id)
+            );
+            CREATE TRIGGER IF NOT EXISTS ppc_probe_insert_guard
+            BEFORE INSERT ON ppc_probe_results
+            WHEN NOT EXISTS (
+                SELECT 1 FROM evaluation_attempts a
+                JOIN candidates c ON c.candidate_id = a.candidate_id
+                WHERE a.attempt_id = NEW.attempt_id
+                  AND a.experiment_id = NEW.experiment_id
+                  AND a.candidate_id = NEW.candidate_id
+                  AND a.role = 'train'
+                  AND a.status = 'completed'
+                  AND c.generation = NEW.generation
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'PPC probe requires a completed matching Train attempt');
+            END;
+            CREATE TRIGGER IF NOT EXISTS ppc_probe_no_replace
+            BEFORE INSERT ON ppc_probe_results
+            WHEN EXISTS (
+                SELECT 1 FROM ppc_probe_results
+                WHERE (experiment_id = NEW.experiment_id
+                       AND generation = NEW.generation
+                       AND probe_index = NEW.probe_index)
+                   OR attempt_id = NEW.attempt_id
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'PPC probe evidence is immutable');
+            END;
+            CREATE TRIGGER IF NOT EXISTS ppc_probe_no_update
+            BEFORE UPDATE ON ppc_probe_results
+            BEGIN
+                SELECT RAISE(ABORT, 'PPC probe evidence is immutable');
+            END;
+            CREATE TRIGGER IF NOT EXISTS ppc_probe_no_delete
+            BEFORE DELETE ON ppc_probe_results
+            BEGIN
+                SELECT RAISE(ABORT, 'PPC probe evidence is immutable');
+            END;
+            CREATE TABLE IF NOT EXISTS lessons (
+                lesson_id TEXT PRIMARY KEY,
+                experiment_id TEXT NOT NULL REFERENCES experiments(experiment_id),
+                source_generation INTEGER NOT NULL CHECK(source_generation > 0),
+                source_role TEXT NOT NULL CHECK(source_role = 'train'),
+                primary_trace_event_id TEXT NOT NULL REFERENCES trace_events(event_id),
+                lesson_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE (experiment_id, source_generation)
+            );
+            CREATE TRIGGER IF NOT EXISTS lesson_insert_guard
+            BEFORE INSERT ON lessons
+            WHEN NEW.source_role != 'train'
+            OR NOT EXISTS (
+                SELECT 1 FROM trace_events t
+                WHERE t.event_id = NEW.primary_trace_event_id
+                  AND t.experiment_id = NEW.experiment_id
+                  AND t.generation = NEW.source_generation
+                  AND t.role = 'train'
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'reusable lessons must be Train-derived');
+            END;
+            CREATE TRIGGER IF NOT EXISTS lesson_no_replace
+            BEFORE INSERT ON lessons
+            WHEN EXISTS (
+                SELECT 1 FROM lessons
+                WHERE lesson_id = NEW.lesson_id
+                   OR (experiment_id = NEW.experiment_id
+                       AND source_generation = NEW.source_generation)
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'train lessons are immutable');
+            END;
+            CREATE TRIGGER IF NOT EXISTS lesson_no_update
+            BEFORE UPDATE ON lessons
+            BEGIN
+                SELECT RAISE(ABORT, 'train lessons are immutable');
+            END;
+            CREATE TRIGGER IF NOT EXISTS lesson_no_delete
+            BEFORE DELETE ON lessons
+            BEGIN
+                SELECT RAISE(ABORT, 'train lessons are immutable');
+            END;
+            CREATE TABLE IF NOT EXISTS lesson_evidence (
+                lesson_id TEXT NOT NULL REFERENCES lessons(lesson_id),
+                trace_event_id TEXT NOT NULL REFERENCES trace_events(event_id),
+                experiment_id TEXT NOT NULL REFERENCES experiments(experiment_id),
+                role TEXT NOT NULL CHECK(role = 'train'),
+                PRIMARY KEY (lesson_id, trace_event_id)
+            );
+            CREATE TRIGGER IF NOT EXISTS lesson_evidence_insert_guard
+            BEFORE INSERT ON lesson_evidence
+            WHEN NOT EXISTS (
+                SELECT 1 FROM lessons l
+                JOIN trace_events t ON t.event_id = NEW.trace_event_id
+                WHERE l.lesson_id = NEW.lesson_id
+                  AND l.experiment_id = NEW.experiment_id
+                  AND t.experiment_id = NEW.experiment_id
+                  AND t.role = 'train'
+                  AND t.generation = l.source_generation
+                  AND NEW.role = 'train'
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'lesson evidence must reference same-generation Train traces');
+            END;
+            CREATE TRIGGER IF NOT EXISTS lesson_evidence_no_replace
+            BEFORE INSERT ON lesson_evidence
+            WHEN EXISTS (
+                SELECT 1 FROM lesson_evidence
+                WHERE lesson_id = NEW.lesson_id AND trace_event_id = NEW.trace_event_id
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'lesson evidence is immutable');
+            END;
+            CREATE TRIGGER IF NOT EXISTS lesson_evidence_no_update
+            BEFORE UPDATE ON lesson_evidence
+            BEGIN
+                SELECT RAISE(ABORT, 'lesson evidence is immutable');
+            END;
+            CREATE TRIGGER IF NOT EXISTS lesson_evidence_no_delete
+            BEFORE DELETE ON lesson_evidence
+            BEGIN
+                SELECT RAISE(ABORT, 'lesson evidence is immutable');
+            END;
+            COMMIT;
+            """
+        )
+        transitions = (
+            (source.value, destination.value)
+            for source, destinations in EVOLUTION_TRANSITIONS.items()
+            for destination in destinations
+        )
+        with self._transaction():
+            self._connection.executemany(
+                "INSERT OR IGNORE INTO allowed_state_transitions (from_state, to_state) "
+                "VALUES (?, ?)",
+                transitions,
+            )
+            self._connection.execute("PRAGMA user_version = 8")
+
+    def _upgrade_ppc_trace_task_ids(self) -> None:
+        with self._transaction():
+            columns = {
+                str(row["name"])
+                for row in self._connection.execute("PRAGMA table_info(trace_events)")
+            }
+            if "task_id" not in columns:
+                self._connection.execute("ALTER TABLE trace_events ADD COLUMN task_id TEXT")
+            rows = self._connection.execute(
+                "SELECT event_id, event_json FROM trace_events WHERE task_id IS NULL"
+            ).fetchall()
+            for row in rows:
+                event = TraceEvent.model_validate_json(str(row["event_json"]))
+                self._connection.execute(
+                    "UPDATE trace_events SET task_id = ? WHERE event_id = ?",
+                    (event.task_id, str(row["event_id"])),
+                )
+            self._connection.execute("PRAGMA user_version = 8")
 
     def _install_candidate_git_schema(self) -> None:
         self._connection.executescript(
@@ -1254,7 +1494,8 @@ class SQLiteStore:
         now = self._now()
         with self._transaction():
             row = self._connection.execute(
-                "SELECT state, current_generation, frontier_candidate_id "
+                "SELECT state, current_generation, frontier_candidate_id, "
+                "current_candidate_ids_json "
                 "FROM experiments WHERE experiment_id = ?",
                 (experiment_id,),
             ).fetchone()
@@ -1270,7 +1511,17 @@ class SQLiteStore:
                 "SELECT candidate_id FROM candidates WHERE experiment_id = ? AND generation = ?",
                 (experiment_id, generation),
             ).fetchall()
-            persisted_ids = {str(candidate_row["candidate_id"]) for candidate_row in candidate_rows}
+            generation_ids = {
+                str(candidate_row["candidate_id"]) for candidate_row in candidate_rows
+            }
+            active_ids = cast(
+                list[str], json.loads(str(row["current_candidate_ids_json"]))
+            )
+            persisted_ids = set(active_ids)
+            if not persisted_ids or not persisted_ids.issubset(generation_ids):
+                raise StoreIntegrityError(
+                    "active decisions must reference current-generation candidates"
+                )
             decision_ids = [decision.candidate_id for decision in decisions]
             if len(decision_ids) != len(set(decision_ids)) or set(decision_ids) != persisted_ids:
                 raise StoreIntegrityError("decisions must cover every candidate exactly once")
@@ -1351,7 +1602,9 @@ class SQLiteStore:
             if state in {EvolutionState.COMPLETED, EvolutionState.FAILED}:
                 raise StoreIntegrityError("terminal experiments cannot start new attempts")
             if role is EvaluationRole.SEALED:
-                raise StoreIntegrityError("sealed evaluation attempts are forbidden in M1")
+                raise StoreIntegrityError(
+                    "sealed evaluation attempts are forbidden during optimization runs"
+                )
             candidate = self._connection.execute(
                 "SELECT experiment_id FROM candidates WHERE candidate_id = ?",
                 (candidate_id,),
@@ -1752,6 +2005,544 @@ class SQLiteStore:
             (experiment_id,),
         ).fetchone()
         return int(row[0]) if row is not None else 0
+
+    def _train_task_ids(self, experiment_id: str) -> tuple[str, ...]:
+        config = self.get_experiment(experiment_id).config
+        task_ids = tuple(
+            task.task_id for task in config.dataset.tasks if task.role is EvaluationRole.TRAIN
+        )
+        if not task_ids:
+            raise StoreIntegrityError("PPC evidence requires frozen Train tasks")
+        return task_ids
+
+    def _completed_train_attempt_results(
+        self,
+        experiment_id: str,
+        candidate_id: str,
+        generation: int,
+        attempt_id: str,
+        train_task_ids: tuple[str, ...],
+    ) -> tuple[TaskResult, ...]:
+        row = self._connection.execute(
+            """
+            SELECT a.experiment_id, a.candidate_id, a.role, a.status, a.task_results_json,
+                   c.experiment_id AS candidate_experiment_id, c.generation
+            FROM evaluation_attempts a
+            JOIN candidates c ON c.candidate_id = a.candidate_id
+            WHERE a.attempt_id = ?
+            """,
+            (attempt_id,),
+        ).fetchone()
+        if (
+            row is None
+            or str(row["experiment_id"]) != experiment_id
+            or str(row["candidate_experiment_id"]) != experiment_id
+            or str(row["candidate_id"]) != candidate_id
+            or int(row["generation"]) != generation
+            or str(row["role"]) != EvaluationRole.TRAIN.value
+            or str(row["status"]) != AttemptStatus.COMPLETED.value
+        ):
+            raise StoreIntegrityError("Train trace must match a completed probe attempt")
+        raw_results = cast(
+            list[dict[str, object]],
+            json.loads(str(row["task_results_json"])) if row["task_results_json"] else [],
+        )
+        results = tuple(TaskResult.model_validate(item) for item in raw_results)
+        if (
+            tuple(result.task_id for result in results) != train_task_ids
+            or any(result.role is not EvaluationRole.TRAIN for result in results)
+        ):
+            raise StoreIntegrityError("probe attempt results do not match the frozen Train split")
+        return results
+
+    def _validate_train_trace_event(
+        self,
+        experiment_id: str,
+        generation: int,
+        event: TraceEvent,
+        events: tuple[TraceEvent, ...],
+        train_task_ids: tuple[str, ...],
+    ) -> None:
+        if event.role is not EvaluationRole.TRAIN or event.candidate_id is None:
+            raise StoreIntegrityError("M3 traces must belong to a Train event and candidate")
+        candidate = self._connection.execute(
+            "SELECT experiment_id, generation FROM candidates WHERE candidate_id = ?",
+            (event.candidate_id,),
+        ).fetchone()
+        if (
+            candidate is None
+            or str(candidate["experiment_id"]) != experiment_id
+            or int(candidate["generation"]) != generation
+        ):
+            raise StoreIntegrityError(
+                "Train trace candidate does not match its experiment and generation"
+            )
+
+        if event.source_attempt_id is None:
+            if event.task_id is not None or event.event_type in {
+                "task_observed",
+                "probe_completed",
+            }:
+                raise StoreIntegrityError("Train execution traces require a completed attempt")
+            return
+
+        results = self._completed_train_attempt_results(
+            experiment_id,
+            event.candidate_id,
+            generation,
+            event.source_attempt_id,
+            train_task_ids,
+        )
+        if event.event_type == "task_observed":
+            self._validate_task_observation(event, results)
+            return
+        if event.event_type == "probe_completed":
+            self._validate_probe_summary(event, results, events)
+            return
+        raise StoreIntegrityError("only PPC probe execution events may cite an attempt")
+
+    @staticmethod
+    def _validate_task_observation(
+        event: TraceEvent,
+        results: tuple[TaskResult, ...],
+    ) -> None:
+        result = next((item for item in results if item.task_id == event.task_id), None)
+        if result is None:
+            raise StoreIntegrityError("Train trace task is not in the completed attempt")
+        classification = classify_task_failure(result)
+        if (
+            event.stage_id != "ppc-probe"
+            or event.provenance is not TraceProvenance.DETERMINISTIC_EVALUATOR
+            or
+            event.observation_digest != canonical_sha256(result.model_dump(mode="json"))
+            or event.failure_category is not classification.category
+            or event.observed_fact != classification.observed_fact
+            or event.input_tokens != result.input_tokens
+            or event.output_tokens != result.output_tokens
+            or event.cost_usd != result.cost_usd
+            or event.elapsed_ms
+            != (
+                max(0, int(result.wall_seconds * 1000))
+                if result.wall_seconds is not None
+                else None
+            )
+        ):
+            raise StoreIntegrityError("Train trace task facts do not match its attempt result")
+
+    @staticmethod
+    def _validate_probe_summary(
+        event: TraceEvent,
+        results: tuple[TaskResult, ...],
+        events: tuple[TraceEvent, ...],
+    ) -> None:
+        task_trace_ids = tuple(
+            item.event_id
+            for item in events
+            if item.event_type == "task_observed"
+            and item.source_attempt_id == event.source_attempt_id
+            and item.candidate_id == event.candidate_id
+        )
+        pass_count = sum(result.outcome.value == "pass" for result in results)
+        expected_fact = f"Train probe recorded {pass_count}/{len(results)} passing tasks."
+        if (
+            event.stage_id != "ppc-probe"
+            or event.provenance is not TraceProvenance.DETERMINISTIC_EVALUATOR
+            or event.task_id is not None
+            or event.observation_digest
+            != canonical_sha256([result.model_dump(mode="json") for result in results])
+            or event.observed_fact != expected_fact
+            or event.evidence_refs != task_trace_ids
+        ):
+            raise StoreIntegrityError("Train probe summary does not match its task traces")
+
+    def _probe_trace_events(
+        self,
+        experiment_id: str,
+        generation: int,
+        candidate_id: str,
+        attempt_id: str,
+    ) -> tuple[TraceEvent, ...]:
+        return tuple(
+            event
+            for event in self.trace_events_for_generation(experiment_id, generation)
+            if event.candidate_id == candidate_id and event.source_attempt_id == attempt_id
+        )
+
+    def save_trace_events(
+        self,
+        experiment_id: str,
+        generation: int,
+        events: tuple[TraceEvent, ...],
+    ) -> tuple[TraceEvent, ...]:
+        if not events:
+            return ()
+        train_task_ids = self._train_task_ids(experiment_id)
+        for event in events:
+            self._validate_train_trace_event(
+                experiment_id,
+                generation,
+                event,
+                events,
+                train_task_ids,
+            )
+        with self._transaction():
+            last_row = self._connection.execute(
+                "SELECT COALESCE(MAX(ordinal), -1) FROM trace_events WHERE experiment_id = ?",
+                (experiment_id,),
+            ).fetchone()
+            next_ordinal = int(last_row[0]) + 1 if last_row is not None else 0
+            saved_events: list[TraceEvent] = []
+            for event in events:
+                existing = self._connection.execute(
+                    "SELECT experiment_id, generation, candidate_id, source_attempt_id, "
+                    "role, ordinal, event_json FROM trace_events WHERE event_id = ?",
+                    (event.event_id,),
+                ).fetchone()
+                if existing is not None:
+                    stored_event = TraceEvent.model_validate_json(str(existing["event_json"]))
+                    expected_event = event.model_copy(update={"ordinal": stored_event.ordinal})
+                    if (
+                        str(existing["experiment_id"]) != experiment_id
+                        or int(existing["generation"]) != generation
+                        or str(existing["candidate_id"]) != event.candidate_id
+                        or existing["source_attempt_id"] != event.source_attempt_id
+                        or str(existing["role"]) != EvaluationRole.TRAIN.value
+                        or stored_event != expected_event
+                    ):
+                        raise StoreIntegrityError("trace event identity is immutable")
+                    saved_events.append(stored_event)
+                    continue
+                stored_event = event.model_copy(update={"ordinal": next_ordinal})
+                event_json = self._dump_json(stored_event)
+                try:
+                    self._connection.execute(
+                        """
+                        INSERT INTO trace_events (
+                            event_id, experiment_id, generation, candidate_id, task_id,
+                            source_attempt_id, role, ordinal, event_json, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            event.event_id,
+                            experiment_id,
+                            generation,
+                            event.candidate_id,
+                            event.task_id,
+                            event.source_attempt_id,
+                            EvaluationRole.TRAIN.value,
+                            next_ordinal,
+                            event_json,
+                            self._now(),
+                        ),
+                    )
+                except sqlite3.IntegrityError as exc:
+                    raise StoreIntegrityError(
+                        "trace event must reference matching Train evidence"
+                    ) from exc
+                saved_events.append(stored_event)
+                next_ordinal += 1
+            return tuple(saved_events)
+
+    def list_trace_events(self, experiment_id: str) -> tuple[TraceEvent, ...]:
+        rows = self._connection.execute(
+            "SELECT event_json FROM trace_events WHERE experiment_id = ? "
+            "ORDER BY generation, ordinal",
+            (experiment_id,),
+        ).fetchall()
+        return tuple(TraceEvent.model_validate_json(str(row["event_json"])) for row in rows)
+
+    def get_trace_event(self, event_id: str) -> TraceEvent | None:
+        row = self._connection.execute(
+            "SELECT event_json FROM trace_events WHERE event_id = ?",
+            (event_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return TraceEvent.model_validate_json(str(row["event_json"]))
+
+    def trace_events_for_generation(
+        self,
+        experiment_id: str,
+        generation: int,
+    ) -> tuple[TraceEvent, ...]:
+        rows = self._connection.execute(
+            "SELECT event_json FROM trace_events "
+            "WHERE experiment_id = ? AND generation = ? ORDER BY ordinal",
+            (experiment_id, generation),
+        ).fetchall()
+        return tuple(TraceEvent.model_validate_json(str(row["event_json"])) for row in rows)
+
+    def save_ppc_probe_result(
+        self,
+        experiment_id: str,
+        evidence: PPCProbeEvidence,
+    ) -> None:
+        candidate = self.get_candidate(evidence.candidate_id).version
+        if candidate.generation < 1 or candidate.parent_candidate_id is None:
+            raise StoreIntegrityError("PPC probe candidate must belong to an outer generation")
+        if candidate.fixture_behavior is not evidence.behavior:
+            raise StoreIntegrityError("PPC probe behavior does not match its candidate snapshot")
+        self._validate_ppc_probe_evidence(
+            experiment_id,
+            evidence,
+            expected_generation=candidate.generation,
+        )
+
+        existing = self._connection.execute(
+            "SELECT evidence_json FROM ppc_probe_results "
+            "WHERE experiment_id = ? AND generation = ? AND probe_index = ?",
+            (experiment_id, candidate.generation, evidence.probe_index),
+        ).fetchone()
+        evidence_json = self._dump_json(evidence)
+        if existing is not None:
+            if str(existing["evidence_json"]) != evidence_json:
+                raise StoreIntegrityError("PPC probe index already has different evidence")
+            return
+
+        try:
+            with self._transaction():
+                self._connection.execute(
+                    """
+                    INSERT INTO ppc_probe_results (
+                        experiment_id, generation, probe_index, candidate_id,
+                        attempt_id, role, score, evidence_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        experiment_id,
+                        candidate.generation,
+                        evidence.probe_index,
+                        evidence.candidate_id,
+                        evidence.attempt_id,
+                        EvaluationRole.TRAIN.value,
+                        evidence.score,
+                        evidence_json,
+                        self._now(),
+                    ),
+                )
+                self._connection.execute(
+                    "UPDATE candidates SET status = ?, decision_reason = ? "
+                    "WHERE candidate_id = ? AND status IN (?, ?)",
+                    (
+                        CandidateStatus.PROBED.value,
+                        "completed Train-only PPC probe",
+                        evidence.candidate_id,
+                        CandidateStatus.PROPOSED.value,
+                        CandidateStatus.PROBED.value,
+                    ),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise StoreIntegrityError("PPC probe evidence failed integrity checks") from exc
+
+    def _validate_ppc_probe_evidence(
+        self,
+        experiment_id: str,
+        evidence: PPCProbeEvidence,
+        *,
+        expected_generation: int,
+    ) -> tuple[TraceEvent, ...]:
+        candidate = self._connection.execute(
+            "SELECT experiment_id, generation, snapshot_json FROM candidates "
+            "WHERE candidate_id = ?",
+            (evidence.candidate_id,),
+        ).fetchone()
+        candidate_version = (
+            CandidateVersion.model_validate_json(str(candidate["snapshot_json"]))
+            if candidate is not None
+            else None
+        )
+        if (
+            candidate is None
+            or str(candidate["experiment_id"]) != experiment_id
+            or int(candidate["generation"]) != expected_generation
+            or candidate_version is None
+            or candidate_version.fixture_behavior is not evidence.behavior
+        ):
+            raise StoreIntegrityError("PPC probe candidate does not match its frozen experiment")
+
+        train_task_ids = self._train_task_ids(experiment_id)
+        attempt_results = self._completed_train_attempt_results(
+            experiment_id,
+            evidence.candidate_id,
+            expected_generation,
+            evidence.attempt_id,
+            train_task_ids,
+        )
+        if evidence.task_results != attempt_results:
+            raise StoreIntegrityError("PPC probe outcomes differ from its completed Train attempt")
+        expected_score = sum(
+            result.outcome.value == "pass" for result in attempt_results
+        ) / len(attempt_results)
+        if evidence.score != expected_score:
+            raise StoreIntegrityError("PPC probe score does not match its Train outcomes")
+
+        trace_events = self._probe_trace_events(
+            experiment_id,
+            expected_generation,
+            evidence.candidate_id,
+            evidence.attempt_id,
+        )
+        if tuple(event.event_id for event in trace_events) != evidence.trace_event_ids:
+            raise StoreIntegrityError("PPC probe references do not match its attempt traces")
+        task_events = tuple(event for event in trace_events if event.event_type == "task_observed")
+        if tuple(event.task_id for event in task_events) != train_task_ids:
+            raise StoreIntegrityError("PPC probe must persist one trace for each frozen Train task")
+        if sum(event.event_type == "probe_completed" for event in trace_events) != 1:
+            raise StoreIntegrityError("PPC probe requires one completed-attempt summary trace")
+        for event in trace_events:
+            self._validate_train_trace_event(
+                experiment_id,
+                expected_generation,
+                event,
+                trace_events,
+                train_task_ids,
+            )
+        return trace_events
+
+    def ppc_probe_result(
+        self,
+        experiment_id: str,
+        generation: int,
+        probe_index: int,
+    ) -> PPCProbeEvidence | None:
+        row = self._connection.execute(
+            "SELECT evidence_json FROM ppc_probe_results "
+            "WHERE experiment_id = ? AND generation = ? AND probe_index = ?",
+            (experiment_id, generation, probe_index),
+        ).fetchone()
+        if row is None:
+            return None
+        return PPCProbeEvidence.model_validate_json(str(row["evidence_json"]))
+
+    def ppc_probe_results(
+        self,
+        experiment_id: str,
+        generation: int,
+    ) -> tuple[PPCProbeEvidence, ...]:
+        rows = self._connection.execute(
+            "SELECT evidence_json FROM ppc_probe_results "
+            "WHERE experiment_id = ? AND generation = ? ORDER BY probe_index",
+            (experiment_id, generation),
+        ).fetchall()
+        return tuple(
+            PPCProbeEvidence.model_validate_json(str(row["evidence_json"])) for row in rows
+        )
+
+    def save_train_lesson(self, experiment_id: str, lesson: TrainLesson) -> None:
+        self._validate_train_lesson(experiment_id, lesson)
+        existing = self._connection.execute(
+            "SELECT experiment_id, source_generation, source_role, lesson_json "
+            "FROM lessons WHERE lesson_id = ?",
+            (lesson.lesson_id,),
+        ).fetchone()
+        lesson_json = self._dump_json(lesson)
+        if existing is not None:
+            if (
+                str(existing["experiment_id"]) != experiment_id
+                or int(existing["source_generation"]) != lesson.source_generation
+                or str(existing["source_role"]) != EvaluationRole.TRAIN.value
+                or str(existing["lesson_json"]) != lesson_json
+            ):
+                raise StoreIntegrityError("train lesson identity is immutable")
+            return
+
+        try:
+            with self._transaction():
+                self._connection.execute(
+                    """
+                    INSERT INTO lessons (
+                        lesson_id, experiment_id, source_generation, source_role,
+                        primary_trace_event_id, lesson_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        lesson.lesson_id,
+                        experiment_id,
+                        lesson.source_generation,
+                        EvaluationRole.TRAIN.value,
+                        lesson.evidence_trace_ids[0],
+                        lesson_json,
+                        self._now(),
+                    ),
+                )
+                self._connection.executemany(
+                    "INSERT INTO lesson_evidence (lesson_id, trace_event_id, experiment_id, role) "
+                    "VALUES (?, ?, ?, ?)",
+                    (
+                        (
+                            lesson.lesson_id,
+                            trace_id,
+                            experiment_id,
+                            EvaluationRole.TRAIN.value,
+                        )
+                        for trace_id in lesson.evidence_trace_ids
+                    ),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise StoreIntegrityError("train lesson evidence failed integrity checks") from exc
+
+    def _validate_train_lesson(
+        self,
+        experiment_id: str,
+        lesson: TrainLesson,
+    ) -> None:
+        config = self.get_experiment(experiment_id).config
+        if config.strategy_id is not StrategyId.PPC or not isinstance(
+            config.strategy_options, PPCOptions
+        ):
+            raise StoreIntegrityError("Train lessons are supported only for PPC experiments")
+        probes = self.ppc_probe_results(experiment_id, lesson.source_generation)
+        if len(probes) != config.strategy_options.probe_count:
+            raise StoreIntegrityError("lesson generation is missing configured Train probes")
+
+        probe_traces = tuple(
+            (probe, self._validate_ppc_probe_evidence(
+                experiment_id,
+                probe,
+                expected_generation=lesson.source_generation,
+            ))
+            for probe in probes
+        )
+        winner, winner_traces = max(
+            probe_traces,
+            key=lambda item: (item[0].score, -item[0].probe_index),
+        )
+        task_traces = tuple(event for event in winner_traces if event.event_type == "task_observed")
+        expected_task_ids = tuple(result.task_id for result in winner.task_results)
+        expected_trace_ids = tuple(event.event_id for event in task_traces)
+        if tuple(event.task_id for event in task_traces) != expected_task_ids:
+            raise StoreIntegrityError("lesson evidence must cover the winning probe's Train tasks")
+        if (
+            lesson.task_ids != expected_task_ids
+            or lesson.evidence_trace_ids != expected_trace_ids
+            or lesson.recommended_behavior is not winner.behavior
+            or lesson.observation_summary != winner.lesson_summary
+        ):
+            raise StoreIntegrityError(
+                "Train lesson content does not match verified winning evidence"
+            )
+
+    def list_train_lessons(
+        self,
+        experiment_id: str,
+        before_generation: int | None = None,
+    ) -> tuple[TrainLesson, ...]:
+        query = "SELECT lesson_json FROM lessons WHERE experiment_id = ? AND source_role = 'train'"
+        parameters: tuple[object, ...] = (experiment_id,)
+        if before_generation is not None:
+            query += " AND source_generation < ?"
+            parameters = (experiment_id, before_generation)
+        query += " ORDER BY source_generation, lesson_id"
+        rows = self._connection.execute(query, parameters).fetchall()
+        verified: list[TrainLesson] = []
+        for row in rows:
+            try:
+                lesson = TrainLesson.model_validate_json(str(row["lesson_json"]))
+                self._validate_train_lesson(experiment_id, lesson)
+            except (StoreIntegrityError, ValidationError):
+                continue
+            verified.append(lesson)
+        return tuple(verified)
 
     def list_events(self, experiment_id: str) -> tuple[StateEventView, ...]:
         rows = self._connection.execute(

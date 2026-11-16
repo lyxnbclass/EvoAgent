@@ -1,9 +1,20 @@
-"""Train-only analysis used to form the M1 Hill Climb strategy context."""
+"""Deterministic, evidence-grounded analysis for optimization strategies."""
 
 from __future__ import annotations
 
-from evoagent.core.contracts import CertifiedEvaluation, EvaluationRole, TaskFixture
-from evoagent.core.engine_contracts import PublicTrainTask, TrainingFeedback
+from evoagent.core.contracts import (
+    CertifiedEvaluation,
+    EvaluationRole,
+    FailureCategory,
+    TaskFixture,
+    TaskOutcome,
+    TaskResult,
+)
+from evoagent.core.engine_contracts import (
+    FailureClassification,
+    PublicTrainTask,
+    TrainingFeedback,
+)
 
 
 def analyze_training_feedback(
@@ -20,4 +31,25 @@ def analyze_training_feedback(
             for task in train_tasks
         ),
         results=evaluation.task_results,
+    )
+
+
+def classify_task_failure(result: TaskResult) -> FailureClassification:
+    """Map a recorded outcome to a deterministic fact, without adding a hypothesis."""
+    categories = {
+        TaskOutcome.PASS: FailureCategory.NONE,
+        TaskOutcome.FAIL: FailureCategory.BEHAVIORAL_FAILURE,
+        TaskOutcome.TIMEOUT: FailureCategory.TIMEOUT,
+        TaskOutcome.INFRA_ERROR: FailureCategory.INFRASTRUCTURE_ERROR,
+    }
+    category = categories[result.outcome]
+    return FailureClassification(
+        task_id=result.task_id,
+        role=result.role,
+        outcome=result.outcome,
+        category=category,
+        observed_fact=(
+            f"Recorded {result.role.value} outcome={result.outcome.value}; "
+            f"failure_category={category.value}."
+        ),
     )
