@@ -4,6 +4,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 from evoagent.core.contracts import (
@@ -348,7 +349,7 @@ class EvolutionEngineTests(unittest.TestCase):
                 )
 
     def test_migrations_preserve_and_protect_receipts(self) -> None:
-        for old_version in (1, 2, 3):
+        for old_version in (1, 2, 3, 4, 5):
             with self.subTest(old_version=old_version):
                 self._check_receipt_migration(old_version)
 
@@ -362,11 +363,26 @@ class EvolutionEngineTests(unittest.TestCase):
             attempts = store.list_attempts(experiment_id)
             events = store.list_events(experiment_id)
             for trigger in (
-                "certified_evaluations_no_replace",
-                "evaluation_attempts_no_replace",
-                "experiment_resume_state_guard",
+                "final_candidate_freeze_insert_guard",
+                "final_candidate_freeze_no_replace",
+                "final_candidate_freeze_no_update",
+                "final_candidate_freeze_no_delete",
+                "frozen_candidate_must_remain_accepted",
+                "sealed_authorization_insert_guard",
+                "sealed_authorization_no_replace",
+                "sealed_authorization_no_update",
+                "sealed_authorization_no_delete",
             ):
                 store._connection.execute(f"DROP TRIGGER {trigger}")
+            store._connection.execute("DROP TABLE sealed_assessment_authorizations")
+            store._connection.execute("DROP TABLE final_candidate_freezes")
+            if old_version < 4:
+                for trigger in (
+                    "certified_evaluations_no_replace",
+                    "evaluation_attempts_no_replace",
+                    "experiment_resume_state_guard",
+                ):
+                    store._connection.execute(f"DROP TRIGGER {trigger}")
             if old_version < 3:
                 for trigger in (
                     "experiment_state_transition_guard",
@@ -380,12 +396,34 @@ class EvolutionEngineTests(unittest.TestCase):
             if old_version == 1:
                 store._connection.execute("DROP INDEX events_by_trace")
                 store._connection.execute("ALTER TABLE state_events DROP COLUMN trace_id")
+            if old_version <= 4:
+                for trigger in (
+                    "candidate_git_snapshot_insert_guard",
+                    "candidate_git_snapshot_no_replace",
+                    "candidate_git_snapshot_no_update",
+                    "candidate_git_snapshot_no_delete",
+                ):
+                    store._connection.execute(f"DROP TRIGGER {trigger}")
+                store._connection.execute("DROP TABLE candidate_git_snapshots")
             store._connection.execute(f"PRAGMA user_version = {old_version}")
 
         with SQLiteStore(database) as store:
-            self.assertEqual(store._connection.execute("PRAGMA user_version").fetchone()[0], 4)
+            self.assertEqual(store._connection.execute("PRAGMA user_version").fetchone()[0], 6)
+            self.assertIsNotNone(
+                store._connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' "
+                    "AND name='candidate_git_snapshots'"
+                ).fetchone()
+            )
+            for table in ("final_candidate_freezes", "sealed_assessment_authorizations"):
+                self.assertIsNotNone(
+                    store._connection.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name = ?",
+                        (table,),
+                    ).fetchone()
+                )
             # An ordinary SQLite connection does not enable recursive_triggers.
-            with sqlite3.connect(database) as direct_db:
+            with closing(sqlite3.connect(database)) as direct_db, direct_db:
                 for statement in (
                     "UPDATE certified_evaluations SET score = 0.75",
                     "DELETE FROM certified_evaluations",

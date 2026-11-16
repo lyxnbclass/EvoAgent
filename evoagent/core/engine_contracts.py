@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from evoagent.core.contracts import (
     CandidateStatus,
@@ -16,6 +16,7 @@ from evoagent.core.contracts import (
     TaskOutcome,
     TaskResult,
 )
+from evoagent.core.mutation import validate_candidate_file_paths
 
 
 class EvolutionState(StrEnum):
@@ -137,6 +138,57 @@ class CandidateVersion(ContractModel):
         if paths != sorted(paths) or len(paths) != len(set(paths)):
             raise ValueError("candidate files must have unique paths in sorted order")
         return self
+
+
+class CandidateGitSnapshotRecord(ContractModel):
+    """Immutable Git provenance stored separately from the candidate content snapshot."""
+
+    candidate_id: Identifier
+    parent_candidate_id: Identifier | None = None
+    commit_id: str = Field(pattern=r"^[0-9a-f]{40,64}$")
+    parent_commit_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{40,64}$")
+    tree_id: str = Field(pattern=r"^[0-9a-f]{40,64}$")
+    diff_digest: Digest
+    changed_paths: tuple[str, ...] = Field(min_length=1)
+
+    @field_validator("changed_paths")
+    @classmethod
+    def validate_changed_paths(cls, paths: tuple[str, ...]) -> tuple[str, ...]:
+        if paths != tuple(sorted(paths)):
+            raise ValueError("Git diff paths must be sorted")
+        validate_candidate_file_paths(paths)
+        return paths
+
+    @model_validator(mode="after")
+    def validate_parent_identity(self) -> CandidateGitSnapshotRecord:
+        if self.parent_candidate_id is None and self.parent_commit_id is not None:
+            raise ValueError("baseline Git snapshot cannot have a parent commit")
+        if self.parent_candidate_id is not None and self.parent_commit_id is None:
+            raise ValueError("child Git snapshot must record its parent commit")
+        return self
+
+
+class FinalCandidateFreezeRecord(ContractModel):
+    """Persisted binding between an accepted frontier and its verified Git snapshot."""
+
+    experiment_id: Identifier
+    candidate_id: Identifier
+    candidate_tree_digest: Digest
+    git_commit: str = Field(pattern=r"^[0-9a-f]{40,64}$")
+    git_tree_id: str = Field(pattern=r"^[0-9a-f]{40,64}$")
+    diff_digest: Digest
+    created_at: str = Field(min_length=1)
+
+
+class SealedEvaluationAuthorizationRecord(ContractModel):
+    """Persisted explicit approval for one frozen final candidate assessment."""
+
+    authorization_id: Identifier
+    experiment_id: Identifier
+    candidate_id: Identifier
+    candidate_tree_digest: Digest
+    git_commit: str = Field(pattern=r"^[0-9a-f]{40,64}$")
+    authorized_at: str = Field(min_length=1)
 
 
 class CandidateProposal(ContractModel):

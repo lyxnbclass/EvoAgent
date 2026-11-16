@@ -1,12 +1,12 @@
 # EvoAgent — 验收进度
 
-**当前结论：M1 最终审核通过（2026-11-15）。** M0 已验收并提交至 GitHub；M1 的确定性 Hill Climb、SQLite、CLI、恢复和隔离验收均已完成。本文件记录真实命令结果。M2 尚未开始。
+**当前结论：M2 验收通过（2026-11-16）。** M0、M1、M2 均已验收。Codex 默认沙箱无法访问本机 Docker npipe；在获准的本机执行上下文中，Codex 成功连接 Docker Desktop 并运行固定无害 fixture，隔离检查全部通过，容器已清理。真实 Windows symlink 因 `WinError 1314` 无法创建；确定性 symlink 拒绝测试和直接覆盖 reparse-point 分支的测试通过，真实 junction 在提升权限后通过。PLAN.md 与 QA_CHECKLIST.md 要求安全负向测试和 symlink traversal fail-closed，没有要求测试环境必须具备创建真实 symlink 的权限，因此该 OS 权限限制不阻断 M2 结项；它作为集成测试限制保留记录。
 
 | 里程碑 | 状态 | 验收证据 |
 |---|---|---|
 | M0 | 验收通过 | pytest 15 项通过；Ruff、mypy、compileall 均通过 |
 | M1 | 验收通过 | 32 项测试通过。Ruff、MyPy、compileall、git diff --check 通过。DEMO 生成 Accepted/Rejected 版本，SQLite 中有 5 个 attempt 和 5 条唯一认证结果。 |
-| M2 | 未开始 | — |
+| M2 | 验收通过 | 全量 pytest 58 passed、2 skipped；Ruff、MyPy、compileall、diff 检查通过。固定容器 smoke 退出码 0，隔离报告通过，清理后无容器残留。真实 symlink 创建受 Windows 权限限制，确定性拒绝测试通过；真实 junction 在提升权限测试中通过。 |
 | M3 | 未开始 | — |
 | M4 | 未开始 | — |
 | M5a | 未开始 | — |
@@ -65,10 +65,47 @@
 
 审核修复补齐了中断与恢复的检查点验证、认证及 attempt 的 SQLite 替换保护，以及同一候选树跨候选 ID 的认证读取。增加回归测试覆盖旧 schema 迁移后保留记录、错误状态跳转、重复提案共用认证，以及评测返回无效数据时正确结束 attempt。已有测试继续覆盖中断后复用认证、运行中 attempt 重试、Gate/Sealed 隔离和预算限制。
 
+## M2 实现与验收状态
+
+- **候选快照：** 通常每个实验在数据库目录旁的 `.cand/<experiment-id>/` 独立 Git 仓库保存候选树；Windows 数据库路径过长时，改用 `LOCALAPPDATA/EvoAgent/<数据库路径摘要>/<experiment-id>`，避免 Git 子进程工作目录越过 Windows 路径限制，并在相同数据库和本机用户数据目录下保持可恢复。Git 命令启用 `core.longpaths`。候选记录父提交、树 ID、实际变更路径及 diff SHA-256；SQLite 保存独立的不可变 Git 收据（schema v6），并持久化最终冻结与 Sealed 授权记录。Git 子进程不读取用户/系统 Git 配置，并在发现非空或重解析点钩子目录时失败关闭。源仓库不会被候选提交修改。
+- **变更边界：** 评测前按父候选与新候选的内容计算真实差异，并复核 Git 暂存区/提交后的实际 diff。只接受配置明确允许的 `target/prompts/**` 与具名 `target/skills/<name>/**`；拒绝越界、空 diff、路径遍历、大小写碰撞、Windows 保留设备名/非法字符、符号链接、junction/reparse point、非普通文件和硬链接。
+- **评测数据：** Run manifest v2 固化 train、gate、sealed 各自的任务数与内容摘要；split 变化进入 run manifest，而不会把 train/sealed 泄漏到 gate 的 `score_comparability_key`。策略只接收去掉期望标签的 train 反馈，Gate 仅由可信评测器用于准入。Sealed 只对已完成实验的 Accepted Gate-certified frontier 开放：可信服务从 SQLite 读取准入、冻结和授权记录，重新核验候选 Git commit、父提交、树和真实 diff 后才返回数据；普通评测入口仍拒绝 Sealed。自造内存凭据、未持久化授权、虚假或错配的 Git 收据均有拒绝测试。
+- **Docker 边界：** 新增 `sandbox-smoke`，只运行固定无害探针，不接受任意用户命令。容器请求显式固定到已核验的本机端点：Windows 本机 Docker npipe 可接受，远端 TCP 和远端 npipe 均拒绝；禁网络、无挂载、非 root、只读根文件系统、丢弃 capabilities、禁提权，并对 CPU、内存、PID、运行时间和临时可写目录设限；容器退出后强制清理。Docker 不可用时失败关闭，没有宿主机执行回退，也没有开启真实任务代码执行。
+- **实际容器验收：通过。** Codex 默认沙箱访问本机 npipe 时被拒绝（`permission denied`）；在获准的本机执行上下文中，`docker version` 成功并报告 Docker Desktop 4.92.0、Engine 29.8.0、context `desktop-linux`、linux/amd64。按仓库文档运行固定无害 `sandbox-smoke`，命令退出码为 **0**。报告确认 UID 65532（非 root）、有效 capabilities 为 0、`no_new_privs=true`、根文件系统只读、受限 tmpfs 可写、网络不可用、Docker socket 不可见、内存上限 128 MiB、PID 上限 16、CPU 上限 0.5。清理检查 `docker ps -a --filter name=evoagent-smoke-` 退出码为 **0** 且无匹配容器，确认 smoke 容器已删除。没有宿主机回退。
+
+### M2 实际命令与结果
+
+本轮环境为 Windows、Python 3.14.6；全套 Python 检查使用仓库 `.venv`。未带 `.venv` 的全局 `python -m pytest` 不含 pytest，因此不是验收运行环境。
+
+| 命令 | 结果 |
+|---|---|
+| `.\.venv\Scripts\python.exe -m pytest -q -rs` | PASS — 58 passed、2 skipped，324.50 秒。默认权限下真实 symlink 测试因 Windows `WinError 1314` 跳过，真实 junction 测试因 `Access is denied` 跳过；确定性 symlink-mode 与直接覆盖 `FILE_ATTRIBUTE_REPARSE_POINT` 分支的模拟测试通过。获准提升权限后单独重跑：真实 junction 测试通过，真实 symlink 测试仍因 `WinError 1314` 跳过。 |
+| `.\.venv\Scripts\python.exe -m ruff check .` | PASS — All checks passed |
+| `.\.venv\Scripts\python.exe -m mypy evoagent` | PASS — 23 个源文件无类型问题 |
+| `.\.venv\Scripts\python.exe -m compileall -q evoagent` | PASS — 退出码 0 |
+| `git -c core.fsmonitor=false diff --check 4339aa7` | PASS — 无空白错误 |
+| 长路径修复前对照：旧布局 `git -C <数据库目录>/.cand/<experiment-id> init`，数据库路径长 291 字符 | REPRODUCED — Git 返回 `Filename too long` |
+| 修复后：`.\.venv\Scripts\python.exe -m evoagent demo --db <同一 291 字符临时数据库路径>` | PASS — CLI DEMO 完成；SQLite 状态 `completed`，5/5 attempts 为 `completed`，5 条认证记录且 5 个 evaluation key 唯一。候选仓库使用数据库路径摘要确定的短本机用户数据目录。 |
+| 默认沙箱的 `docker version` | BLOCKED — 退出码 1，访问本机 npipe 返回 `permission denied`。获准提升权限后同命令 PASS — Docker Desktop 4.92.0，Engine 29.8.0，context `desktop-linux`，linux/amd64。 |
+| `docker pull python:3.12-slim-bookworm` | PASS — 下载文档指定镜像，digest `sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df`。 |
+| 首次固定 fixture 调用 | FAIL — 退出码 1；原始 Docker 拒绝 `--pid=private`（`invalid PID mode`）。修复后重跑。 |
+| 修复后：`.\.venv\Scripts\python.exe -m evoagent sandbox-smoke --image python:3.12-slim-bookworm` | PASS — 实际容器命令退出码 0；uid=65532、cap_eff=0、no_new_privs=true、rootfs_read_only=true、tmpfs_writable=true、network_blocked=true、docker_socket_visible=false、memory=134217728、pids=16、cpu=0.5。 |
+| `docker ps -a --filter name=evoagent-smoke-` | PASS — 清理核验退出码 0，无匹配容器；smoke 自动清理完成，无残留。 |
+
+### 本轮修复
+
+- **Docker 端点：** Windows 本机 `npipe:////./pipe/<pipe-name>` 被接受；远端 npipe 和 TCP 被拒绝，均有回归测试。
+- **Sealed 授权：** SQLite schema 升至 v6，冻结与授权记录不可替换、更新或删除。Sealed 访问依赖持久化 Gate 准入、冻结和授权、完成态最终 frontier，以及再次核验通过的 Git 收据；普通评测入口拒绝 Sealed。
+- **Windows 长路径：** 保留短数据库路径下数据库旁候选仓库布局；过长数据库路径改用本机用户数据目录中的确定性仓库位置。旧布局在同一长路径上复现 `Filename too long`，修复后 CLI DEMO 完整结束并核实 5 个完成 attempt 和 5 条唯一认证记录。
+- **Reparse point：** 自动化测试直接覆盖 `FILE_ATTRIBUTE_REPARSE_POINT` 分支并通过。真实 symlink 与 junction 分开记录：symlink 因 `WinError 1314` 在默认及提升权限执行中均未能创建，故为跳过；junction 默认权限下因 `Access is denied` 跳过，提升权限后实际创建并通过。PLAN.md 的 M2 Gate 要求安全负向测试；QA_CHECKLIST.md 要求 symlink traversal fail-closed。仓库测试已确定性验证 symlink 拒绝分支，并直接验证 Windows reparse-point 分支，真实 junction 也验证通过。两份验收文档没有把“必须能创建真实 symlink”列为结项门槛，因此这一权限限制已披露但不阻断 M2 结项。
+- **M1 回归：** 全量测试通过 v4→v5→v6 迁移与既有收据保留、认证幂等、中断恢复、Hill Climb frontier 保持；实际 CLI DEMO 完成 5 个 attempt 并写入 5 条唯一认证记录。
+
+**M2 最终结论：** 代码复审通过；固定 fixture 容器 smoke 已在 Codex 可连接本机 Docker 引擎的获准执行上下文中通过，隔离属性与清理结果均有实际证据，M2 整体验收通过。真实 symlink 因 Windows `WinError 1314` 未能执行，作为环境限制记录；确定性 symlink/reparse-point 拒绝测试通过，真实 junction 提升权限后通过。M2 未执行真实 LLM、外部 benchmark、PPC 或任何用户/模型生成命令。M3 尚未开始。
+
 ## Git 与范围边界
 
-M0 初始提交为 `3efe2f814870ad493eef47c165f673e3e237d092`，M1 实现提交为 `3e08de7`。M1 运行生成的 SQLite 文件在 Git 忽略的 `.evoagent/` 目录中。
+M0 初始提交为 `3efe2f814870ad493eef47c165f673e3e237d092`，M1 最终验收基线为 `4339aa72446ce1af2151fd31e9639f4007cea8de`（`fix: finalize M1 recovery and certification integrity`）。M1 运行生成的 SQLite 文件在 Git 忽略的 `.evoagent/` 目录中。
 
-## 下一里程碑（仅摘要）
+## 后续里程碑（仅摘要）
 
-M2 计划实现更完整的评测信任边界、候选 Git 快照和安全限制执行器。M1 未实现 Docker sandbox、Git candidate snapshots、Web/API、PPC、真实 LLM 或外部 benchmark，也没有进入 M2。
+M3 尚未开始。M2 未运行真实 LLM、外部 benchmark、PPC 或任何用户/模型生成命令；Web/API 仍按计划留在 M5。

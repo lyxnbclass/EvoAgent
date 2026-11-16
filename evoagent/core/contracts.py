@@ -8,6 +8,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from evoagent.core.hashing import canonical_sha256
+from evoagent.core.mutation import validate_candidate_file_paths, validate_mutation_allowlist
 
 Digest = Annotated[str, Field(pattern=r"^sha256:[0-9a-f]{64}$")]
 Identifier = Annotated[
@@ -125,6 +126,16 @@ class DatasetFixture(ContractModel):
 
 class EvaluationTaskIdentity(ContractModel):
     task_id: Identifier
+    content_digest: Digest
+
+
+class DatasetSplitIdentity(ContractModel):
+    """Frozen, non-revealing identity for one evaluation split."""
+
+    dataset_id: Identifier
+    dataset_revision: Identifier
+    role: EvaluationRole
+    task_count: int = Field(strict=True, ge=0)
     content_digest: Digest
 
 
@@ -257,21 +268,7 @@ class ExperimentDefinition(ContractModel):
 
     @staticmethod
     def _validate_mutable_paths(paths: tuple[str, ...]) -> None:
-        if len(paths) != len(set(paths)):
-            raise ValueError("mutable_paths must not contain duplicates")
-        for path in paths:
-            if "\\" in path or path.startswith("/") or ":" in path:
-                raise ValueError(f"invalid mutable path: {path!r}")
-            parts = path.split("/")
-            if (
-                len(parts) < 3
-                or parts[0] != "target"
-                or parts[1] not in {"prompts", "skills"}
-                or any(part in {"", ".", ".."} for part in parts)
-            ):
-                raise ValueError(
-                    "mutable paths must be files beneath target/prompts/ or target/skills/"
-                )
+        validate_mutation_allowlist(paths)
 
 
 class FrozenEvaluationContract(ContractModel):
@@ -300,7 +297,7 @@ class FrozenEvaluationContract(ContractModel):
 class RunManifest(ContractModel):
     """Stable per-run audit data. It intentionally contains strategy and budget settings."""
 
-    manifest_version: Literal[1] = 1
+    manifest_version: Literal[1, 2] = 2
     experiment_name: str
     strategy_id: StrategyId
     strategy_options: StrategyOptions
@@ -309,10 +306,20 @@ class RunManifest(ContractModel):
     dataset_id: Identifier
     dataset_revision: Identifier
     dataset_content_digest: Digest
+    split_identities: tuple[DatasetSplitIdentity, ...] = ()
     evaluation_contract: FrozenEvaluationContract
     budgets: BudgetLimits
     run_seed: int = Field(strict=True, ge=0, le=2_147_483_647)
     proposer_profile_id: Identifier
+
+    @model_validator(mode="after")
+    def validate_frozen_splits(self) -> RunManifest:
+        roles = tuple(identity.role for identity in self.split_identities)
+        if self.manifest_version == 2 and roles != tuple(EvaluationRole):
+            raise ValueError("manifest v2 must freeze train, gate, and sealed split identities")
+        if len(roles) != len(set(roles)):
+            raise ValueError("run manifest split identities must have unique roles")
+        return self
 
 
 class Candidate(ContractModel):
@@ -326,7 +333,7 @@ class Candidate(ContractModel):
     @field_validator("changed_paths")
     @classmethod
     def reject_protected_candidate_paths(cls, paths: tuple[str, ...]) -> tuple[str, ...]:
-        ExperimentDefinition._validate_mutable_paths(paths)
+        validate_candidate_file_paths(paths)
         return paths
 
 
