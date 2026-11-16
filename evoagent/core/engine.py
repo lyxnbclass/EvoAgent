@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
+import tempfile
+from pathlib import Path
 from typing import Any
 
 from evoagent.analysis import analyze_training_feedback
@@ -22,6 +26,7 @@ from evoagent.core.engine_contracts import (
     EVOLUTION_TRANSITIONS,
     CandidateDecision,
     CandidateFile,
+    CandidateGitSnapshotRecord,
     CandidateVersion,
     EvolutionState,
     FixtureBehavior,
@@ -30,11 +35,14 @@ from evoagent.core.engine_contracts import (
     TrainingFeedback,
 )
 from evoagent.core.hashing import canonical_sha256, run_manifest_hash, score_comparability_key
+from evoagent.core.mutation import default_candidate_file_path, validate_candidate_changes
 from evoagent.evaluation.fake import (
     DeterministicFixtureEvaluator,
     EvaluationExecutionError,
     score_task_results,
 )
+from evoagent.evaluation.splits import FrozenDatasetSplits
+from evoagent.storage.candidate_git import CandidateGitStore
 from evoagent.storage.sqlite_store import (
     ExperimentCheckpoint,
     SQLiteStore,
@@ -60,6 +68,37 @@ class SimulatedInterruption(EvolutionEngineError):
     """Test hook used to model a process interruption at a durable boundary."""
 
 
+def _candidate_repository_root_for_database(database_path: Path) -> Path:
+    adjacent_root = database_path.parent / ".cand"
+    if os.name != "nt" or _fits_windows_git_paths(adjacent_root):
+        return adjacent_root
+
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data is None:
+        local_app_data = str(Path.home() / "AppData" / "Local")
+    local_root = Path(local_app_data)
+    if not local_root.is_absolute() or str(local_root).startswith(("\\\\", "//")):
+        raise EvolutionEngineError("candidate snapshots require a local absolute storage path")
+    database_key = hashlib.sha256(
+        os.path.normcase(str(database_path)).encode("utf-8")
+    ).hexdigest()[:24]
+    fallback_root = local_root / "EvoAgent" / database_key
+    if not _fits_windows_git_paths(fallback_root):
+        raise EvolutionEngineError("local candidate snapshot path is too long for Windows Git")
+    return fallback_root
+
+
+def _fits_windows_git_paths(root: Path) -> bool:
+    repository = root / f"experiment-{'0' * 32}"
+    longest_git_paths = (
+        repository / ".git" / "config",
+        repository / ".git" / "objects" / "ff" / ("f" * 38),
+    )
+    return all(
+        len(str(path).encode("utf-16-le")) // 2 <= 255 for path in longest_git_paths
+    )
+
+
 class EvolutionEngine:
     """Run one persistent, single-frontier Hill Climb experiment."""
 
@@ -69,10 +108,22 @@ class EvolutionEngine:
         *,
         strategy: OptimizationStrategy | None = None,
         evaluator: DeterministicFixtureEvaluator | None = None,
+        candidate_repository_root: str | Path | None = None,
     ) -> None:
         self.store = store
         self.strategy = strategy or HillClimbStrategy()
         self.evaluator = evaluator or DeterministicFixtureEvaluator()
+        self._temporary_candidate_root: tempfile.TemporaryDirectory[str] | None = None
+        if candidate_repository_root is not None:
+            candidate_root = Path(candidate_repository_root)
+        elif store.database_path is not None:
+            candidate_root = _candidate_repository_root_for_database(store.database_path)
+        else:
+            self._temporary_candidate_root = tempfile.TemporaryDirectory(
+                prefix="evoagent-candidate-repos-"
+            )
+            candidate_root = Path(self._temporary_candidate_root.name)
+        self.candidate_git = CandidateGitStore(candidate_root)
 
     def create_experiment(self, config: ExperimentDefinition) -> str:
         self._require_hill_climb(config)
@@ -305,7 +356,7 @@ class EvolutionEngine:
         except KeyError:
             pass
         config = checkpoint.config
-        file_path = config.mutable_paths[0]
+        file_path = default_candidate_file_path(config.mutable_paths[0])
         contents = "Follow the supplied task instructions accurately.\n"
         files = (CandidateFile(path=file_path, contents=contents),)
         version = CandidateVersion(
@@ -330,7 +381,8 @@ class EvolutionEngine:
         )
         if certification is None:
             raise StoreIntegrityError("frontier candidate has no certified train feedback")
-        return analyze_training_feedback(checkpoint.config.dataset.tasks, certification.evaluation)
+        train_tasks = FrozenDatasetSplits(checkpoint.config.dataset).train_feedback_tasks()
+        return analyze_training_feedback(train_tasks, certification.evaluation)
 
     def _strategy_context(self, checkpoint: ExperimentCheckpoint) -> StrategyContext:
         if checkpoint.frontier_candidate_id is None:
@@ -383,8 +435,7 @@ class EvolutionEngine:
         if checkpoint.frontier_candidate_id is None:
             raise StoreIntegrityError("cannot validate candidates without an active frontier")
         parent = self.store.get_candidate(checkpoint.frontier_candidate_id).version
-        allowed = set(checkpoint.config.mutable_paths)
-        parent_files = {file.path: file.contents for file in parent.files}
+        allowed = checkpoint.config.mutable_paths
         for record in self.store.candidates_for_generation(
             checkpoint.experiment_id,
             checkpoint.current_generation,
@@ -393,29 +444,35 @@ class EvolutionEngine:
             if candidate.status is CandidateStatus.INVALID:
                 continue
             try:
-                self._validate_candidate(parent, candidate, allowed, parent_files)
+                self._validate_candidate(parent, candidate, allowed)
             except ValueError as exc:
                 self.store.mark_candidate_invalid(candidate.candidate_id, str(exc))
+                continue
+            self._ensure_candidate_snapshot(checkpoint, candidate)
 
     @staticmethod
     def _validate_candidate(
         parent: CandidateVersion,
         candidate: CandidateVersion,
-        allowed_paths: set[str],
-        parent_files: dict[str, str],
+        allowed_paths: tuple[str, ...],
     ) -> None:
         if candidate.parent_candidate_id != parent.candidate_id:
             raise ValueError("candidate parent does not match the active Hill Climb frontier")
+        expected_parent_digest = EvolutionEngine._tree_digest(
+            parent.files,
+            parent.fixture_behavior,
+        )
+        if parent.tree_digest != expected_parent_digest:
+            raise ValueError("candidate parent snapshot digest does not match its contents")
+        expected_candidate_digest = EvolutionEngine._tree_digest(
+            candidate.files,
+            candidate.fixture_behavior,
+        )
+        if candidate.tree_digest != expected_candidate_digest:
+            raise ValueError("candidate snapshot digest does not match its contents")
         candidate_files = {file.path: file.contents for file in candidate.files}
-        if set(candidate_files) != set(parent_files):
-            raise ValueError("candidate may not add or remove files in M1")
-        changed = {path for path in candidate_files if candidate_files[path] != parent_files[path]}
-        if not changed:
-            raise ValueError("candidate does not change any files")
-        if not changed.issubset(allowed_paths):
-            raise ValueError("candidate changes a path outside the configured mutation surface")
-        for path in candidate_files:
-            ExperimentDefinition._validate_mutable_paths((path,))
+        parent_files = {file.path: file.contents for file in parent.files}
+        validate_candidate_changes(parent_files, candidate_files, allowed_paths)
 
     def _evaluate_candidates(
         self,
@@ -540,12 +597,83 @@ class EvolutionEngine:
         self.store.save_training_candidate(checkpoint.experiment_id, version.candidate_id)
         return int(created)
 
+    def _ensure_candidate_snapshot(
+        self,
+        checkpoint: ExperimentCheckpoint,
+        candidate: CandidateVersion,
+    ) -> CandidateVersion:
+        """Create or verify the isolated Git snapshot before any fixture evaluation."""
+        candidate = self.store.get_candidate(candidate.candidate_id).version
+        expected_digest = self._tree_digest(candidate.files, candidate.fixture_behavior)
+        if candidate.tree_digest != expected_digest:
+            raise StoreIntegrityError("candidate tree digest does not match its stored files")
+
+        if candidate.parent_candidate_id is None:
+            if candidate.generation != 0:
+                raise StoreIntegrityError("non-baseline candidate is missing its parent candidate")
+            parent_commit = None
+            parent_files: dict[str, str] = {}
+        else:
+            parent = self.store.get_candidate(candidate.parent_candidate_id).version
+            parent = self._ensure_candidate_snapshot(checkpoint, parent)
+            parent_snapshot = self.store.get_candidate_git_snapshot(parent.candidate_id)
+            if parent_snapshot is None:
+                raise StoreIntegrityError("candidate parent has no immutable Git snapshot")
+            parent_commit = parent_snapshot.commit_id
+            self._validate_candidate(parent, candidate, checkpoint.config.mutable_paths)
+            parent_files = {file.path: file.contents for file in parent.files}
+
+        candidate_files = {file.path: file.contents for file in candidate.files}
+        existing_snapshot = self.store.get_candidate_git_snapshot(candidate.candidate_id)
+        if existing_snapshot is not None:
+            self.candidate_git.verify_candidate(
+                checkpoint.experiment_id,
+                candidate.candidate_id,
+                candidate.parent_candidate_id,
+                existing_snapshot.commit_id,
+                existing_snapshot.parent_commit_id,
+                existing_snapshot.tree_id,
+                existing_snapshot.diff_digest,
+                candidate_files,
+                checkpoint.config.mutable_paths,
+            )
+            return candidate
+
+        if candidate.parent_candidate_id is None:
+            validate_candidate_changes({}, candidate_files, checkpoint.config.mutable_paths)
+        else:
+            validate_candidate_changes(
+                parent_files,
+                candidate_files,
+                checkpoint.config.mutable_paths,
+            )
+        snapshot = self.candidate_git.commit_candidate(
+            checkpoint.experiment_id,
+            candidate.candidate_id,
+            candidate.parent_candidate_id,
+            parent_commit,
+            candidate_files,
+            checkpoint.config.mutable_paths,
+        )
+        git_record = CandidateGitSnapshotRecord(
+            candidate_id=candidate.candidate_id,
+            parent_candidate_id=candidate.parent_candidate_id,
+            commit_id=snapshot.commit,
+            parent_commit_id=snapshot.parent_commit,
+            tree_id=snapshot.tree_id,
+            diff_digest=snapshot.diff_digest,
+            changed_paths=snapshot.changed_paths,
+        )
+        self.store.save_candidate_git_snapshot(checkpoint.experiment_id, git_record)
+        return candidate
+
     def _certify(
         self,
         checkpoint: ExperimentCheckpoint,
         candidate: CandidateVersion,
         role: EvaluationRole,
     ) -> tuple[StoredCertification, bool]:
+        candidate = self._ensure_candidate_snapshot(checkpoint, candidate)
         tasks = self._tasks_for_role(checkpoint.config, role)
         if not tasks:
             raise EvolutionEngineError(f"no {role.value} fixture tasks are configured")
@@ -670,9 +798,12 @@ class EvolutionEngine:
         config: ExperimentDefinition,
         role: EvaluationRole,
     ) -> tuple[TaskFixture, ...]:
-        if role is EvaluationRole.SEALED:
-            raise EvolutionEngineError("sealed tasks are final-only and unavailable in M1")
-        return tuple(task for task in config.dataset.tasks if task.role is role)
+        splits = FrozenDatasetSplits(config.dataset)
+        if role is EvaluationRole.TRAIN:
+            return splits.train_feedback_tasks()
+        if role is EvaluationRole.GATE:
+            return splits.gate_admission_tasks()
+        raise EvolutionEngineError("sealed tasks require a separately authorized final assessment")
 
     @staticmethod
     def _tree_digest(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sqlite3
 import sys
 from collections.abc import Sequence
@@ -13,6 +14,7 @@ from pydantic import ValidationError
 from evoagent.core.config import ConfigLoadError, load_config
 from evoagent.core.contracts import EvaluationMode, EvaluationRole
 from evoagent.core.engine import EvolutionEngine, EvolutionEngineError
+from evoagent.runtime.sandbox import DockerSandbox, SandboxError
 from evoagent.storage.sqlite_store import SQLiteStore, StoreIntegrityError
 
 _DEFAULT_DATABASE = Path(".evoagent/evoagent.sqlite3")
@@ -50,6 +52,14 @@ def _parser() -> argparse.ArgumentParser:
     show = commands.add_parser("show", help="show candidates, attempts and certified scores")
     show.add_argument("--experiment-id", required=True)
     show.add_argument("--db", type=Path, default=_DEFAULT_DATABASE)
+
+    sandbox_smoke = commands.add_parser(
+        "sandbox-smoke",
+        help="verify Docker isolation with one fixed harmless fixture",
+    )
+    sandbox_smoke.add_argument(
+        "--image", required=True, help="an image already present in local Docker"
+    )
     return parser
 
 
@@ -64,12 +74,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _list_experiments(args.db)
         if args.command == "show":
             return _show_experiment(args.db, args.experiment_id)
+        if args.command == "sandbox-smoke":
+            return _sandbox_smoke(args.image)
     except (
         ConfigLoadError,
         EvolutionEngineError,
         KeyError,
         sqlite3.Error,
         StoreIntegrityError,
+        SandboxError,
+        ValueError,
         ValidationError,
         OSError,
     ) as exc:
@@ -113,6 +127,12 @@ def _list_experiments(database: Path) -> int:
 def _show_experiment(database: Path, experiment_id: str) -> int:
     with SQLiteStore(database) as store:
         _print_summary(store, experiment_id)
+    return 0
+
+
+def _sandbox_smoke(image: str) -> int:
+    report = DockerSandbox(image).smoke()
+    print(json.dumps(report.model_dump(mode="json"), indent=2, sort_keys=True))
     return 0
 
 

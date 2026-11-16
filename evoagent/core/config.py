@@ -15,6 +15,7 @@ from evoagent.core.contracts import (
     RunManifest,
 )
 from evoagent.core.hashing import run_manifest_hash, score_comparability_key
+from evoagent.evaluation.splits import FrozenDatasetSplits
 
 
 class ConfigLoadError(ValueError):
@@ -74,6 +75,7 @@ def build_run_manifest(config: ExperimentDefinition) -> RunManifest:
         dataset_id=config.dataset.dataset_id,
         dataset_revision=config.dataset.revision,
         dataset_content_digest=config.dataset.content_digest,
+        split_identities=FrozenDatasetSplits(config.dataset).identities,
         evaluation_contract=build_frozen_evaluation_contract(config),
         budgets=config.budgets,
         run_seed=config.run_seed,

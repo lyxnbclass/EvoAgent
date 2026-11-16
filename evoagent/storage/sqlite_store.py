@@ -26,8 +26,11 @@ from evoagent.core.contracts import (
 from evoagent.core.engine_contracts import (
     EVOLUTION_TRANSITIONS,
     CandidateDecision,
+    CandidateGitSnapshotRecord,
     CandidateVersion,
     EvolutionState,
+    FinalCandidateFreezeRecord,
+    SealedEvaluationAuthorizationRecord,
     StateEventView,
 )
 from evoagent.core.hashing import canonical_sha256
@@ -72,14 +75,16 @@ class StoredCertification:
 class SQLiteStore:
     """Single-process, single-writer SQLite store with immutable score receipts."""
 
-    _SCHEMA_VERSION = 4
+    _SCHEMA_VERSION = 6
 
     def __init__(self, database: str | Path) -> None:
         database_text = str(database)
+        self.database_path: Path | None = None
         if database_text != ":memory:":
             database_path = Path(database_text).expanduser()
             database_path.parent.mkdir(parents=True, exist_ok=True)
-            database_text = str(database_path)
+            self.database_path = database_path.resolve(strict=False)
+            database_text = str(self.database_path)
         self._connection = sqlite3.connect(
             database_text,
             timeout=30.0,
@@ -215,6 +220,12 @@ class SQLiteStore:
             version = 3
         if version == 3:
             self._install_write_guards()
+            version = 4
+        if version == 4:
+            self._install_candidate_git_schema()
+            version = 5
+        if version == 5:
+            self._install_sealed_assessment_schema()
             return
         if version != 0:
             raise StoreIntegrityError(f"no migration path for database schema version {version}")
@@ -388,6 +399,188 @@ class SQLiteStore:
             """
         )
         self._install_write_guards()
+        self._install_candidate_git_schema()
+        self._install_sealed_assessment_schema()
+
+    def _install_candidate_git_schema(self) -> None:
+        self._connection.executescript(
+            """
+            BEGIN IMMEDIATE;
+            CREATE TABLE IF NOT EXISTS candidate_git_snapshots (
+                candidate_id TEXT PRIMARY KEY REFERENCES candidates(candidate_id),
+                experiment_id TEXT NOT NULL REFERENCES experiments(experiment_id),
+                parent_candidate_id TEXT,
+                commit_id TEXT NOT NULL,
+                parent_commit_id TEXT,
+                tree_id TEXT NOT NULL,
+                diff_digest TEXT NOT NULL,
+                changed_paths_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE (experiment_id, commit_id)
+            );
+            CREATE TRIGGER IF NOT EXISTS candidate_git_snapshot_insert_guard
+            BEFORE INSERT ON candidate_git_snapshots
+            WHEN NOT EXISTS (
+                SELECT 1 FROM candidates child
+                WHERE child.candidate_id = NEW.candidate_id
+                  AND child.experiment_id = NEW.experiment_id
+                  AND child.parent_candidate_id IS NEW.parent_candidate_id
+                  AND (
+                    (child.parent_candidate_id IS NULL AND NEW.parent_commit_id IS NULL)
+                    OR EXISTS (
+                        SELECT 1 FROM candidate_git_snapshots parent
+                        WHERE parent.candidate_id = child.parent_candidate_id
+                          AND parent.commit_id = NEW.parent_commit_id
+                          AND parent.experiment_id = child.experiment_id
+                    )
+                  )
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'candidate Git snapshot must match its frozen parent');
+            END;
+            CREATE TRIGGER IF NOT EXISTS candidate_git_snapshot_no_replace
+            BEFORE INSERT ON candidate_git_snapshots
+            WHEN EXISTS (
+                SELECT 1 FROM candidate_git_snapshots
+                WHERE candidate_id = NEW.candidate_id OR commit_id = NEW.commit_id
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'candidate Git snapshots are immutable');
+            END;
+            CREATE TRIGGER IF NOT EXISTS candidate_git_snapshot_no_update
+            BEFORE UPDATE ON candidate_git_snapshots
+            BEGIN
+                SELECT RAISE(ABORT, 'candidate Git snapshots are immutable');
+            END;
+            CREATE TRIGGER IF NOT EXISTS candidate_git_snapshot_no_delete
+            BEFORE DELETE ON candidate_git_snapshots
+            BEGIN
+                SELECT RAISE(ABORT, 'candidate Git snapshots are immutable');
+            END;
+            PRAGMA user_version = 5;
+            COMMIT;
+            """
+        )
+
+    def _install_sealed_assessment_schema(self) -> None:
+        self._connection.executescript(
+            """
+            BEGIN IMMEDIATE;
+            CREATE TABLE IF NOT EXISTS final_candidate_freezes (
+                candidate_id TEXT PRIMARY KEY REFERENCES candidates(candidate_id),
+                experiment_id TEXT NOT NULL REFERENCES experiments(experiment_id),
+                candidate_tree_digest TEXT NOT NULL,
+                git_commit TEXT NOT NULL,
+                git_tree_id TEXT NOT NULL,
+                diff_digest TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE (experiment_id, candidate_id)
+            );
+            CREATE TRIGGER IF NOT EXISTS final_candidate_freeze_insert_guard
+            BEFORE INSERT ON final_candidate_freezes
+            WHEN NOT EXISTS (
+                SELECT 1
+                FROM experiments e
+                JOIN candidates c ON c.experiment_id = e.experiment_id
+                JOIN candidate_git_snapshots s ON s.candidate_id = c.candidate_id
+                JOIN certified_evaluations cert
+                    ON cert.experiment_id = c.experiment_id
+                   AND cert.candidate_id = c.candidate_id
+                   AND cert.role = 'gate'
+                WHERE e.experiment_id = NEW.experiment_id
+                  AND e.state = 'completed'
+                  AND e.frontier_candidate_id = NEW.candidate_id
+                  AND c.candidate_id = NEW.candidate_id
+                  AND c.status = 'accepted'
+                  AND c.tree_digest = NEW.candidate_tree_digest
+                  AND s.commit_id = NEW.git_commit
+                  AND s.tree_id = NEW.git_tree_id
+                  AND s.diff_digest = NEW.diff_digest
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'final freeze requires an accepted completed frontier');
+            END;
+            CREATE TRIGGER IF NOT EXISTS final_candidate_freeze_no_replace
+            BEFORE INSERT ON final_candidate_freezes
+            WHEN EXISTS (
+                SELECT 1 FROM final_candidate_freezes
+                WHERE candidate_id = NEW.candidate_id
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'final candidate freezes are immutable');
+            END;
+            CREATE TRIGGER IF NOT EXISTS final_candidate_freeze_no_update
+            BEFORE UPDATE ON final_candidate_freezes
+            BEGIN
+                SELECT RAISE(ABORT, 'final candidate freezes are immutable');
+            END;
+            CREATE TRIGGER IF NOT EXISTS final_candidate_freeze_no_delete
+            BEFORE DELETE ON final_candidate_freezes
+            BEGIN
+                SELECT RAISE(ABORT, 'final candidate freezes are immutable');
+            END;
+            CREATE TRIGGER IF NOT EXISTS frozen_candidate_must_remain_accepted
+            BEFORE UPDATE OF status ON candidates
+            WHEN NEW.status != 'accepted'
+             AND EXISTS (
+                SELECT 1 FROM final_candidate_freezes
+                WHERE candidate_id = OLD.candidate_id
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'a frozen final candidate must remain accepted');
+            END;
+            CREATE TABLE IF NOT EXISTS sealed_assessment_authorizations (
+                authorization_id TEXT PRIMARY KEY,
+                experiment_id TEXT NOT NULL REFERENCES experiments(experiment_id),
+                candidate_id TEXT NOT NULL REFERENCES candidates(candidate_id),
+                candidate_tree_digest TEXT NOT NULL,
+                git_commit TEXT NOT NULL,
+                authorized_at TEXT NOT NULL,
+                UNIQUE (experiment_id, candidate_id, authorization_id)
+            );
+            CREATE INDEX IF NOT EXISTS authorizations_by_candidate
+                ON sealed_assessment_authorizations(experiment_id, candidate_id);
+            CREATE TRIGGER IF NOT EXISTS sealed_authorization_insert_guard
+            BEFORE INSERT ON sealed_assessment_authorizations
+            WHEN NOT EXISTS (
+                SELECT 1
+                FROM final_candidate_freezes f
+                JOIN experiments e ON e.experiment_id = f.experiment_id
+                JOIN candidates c ON c.candidate_id = f.candidate_id
+                WHERE f.experiment_id = NEW.experiment_id
+                  AND f.candidate_id = NEW.candidate_id
+                  AND f.candidate_tree_digest = NEW.candidate_tree_digest
+                  AND f.git_commit = NEW.git_commit
+                  AND e.state = 'completed'
+                  AND e.frontier_candidate_id = NEW.candidate_id
+                  AND c.status = 'accepted'
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'sealed authorization requires the persisted final freeze');
+            END;
+            CREATE TRIGGER IF NOT EXISTS sealed_authorization_no_replace
+            BEFORE INSERT ON sealed_assessment_authorizations
+            WHEN EXISTS (
+                SELECT 1 FROM sealed_assessment_authorizations
+                WHERE authorization_id = NEW.authorization_id
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'sealed assessment authorizations are immutable');
+            END;
+            CREATE TRIGGER IF NOT EXISTS sealed_authorization_no_update
+            BEFORE UPDATE ON sealed_assessment_authorizations
+            BEGIN
+                SELECT RAISE(ABORT, 'sealed assessment authorizations are immutable');
+            END;
+            CREATE TRIGGER IF NOT EXISTS sealed_authorization_no_delete
+            BEFORE DELETE ON sealed_assessment_authorizations
+            BEGIN
+                SELECT RAISE(ABORT, 'sealed assessment authorizations are immutable');
+            END;
+            PRAGMA user_version = 6;
+            COMMIT;
+            """
+        )
 
     def _install_write_guards(self) -> None:
         transitions = (
@@ -744,6 +937,257 @@ class SQLiteStore:
                     now,
                 ),
             )
+
+    def save_candidate_git_snapshot(
+        self,
+        experiment_id: str,
+        snapshot: CandidateGitSnapshotRecord,
+    ) -> CandidateGitSnapshotRecord:
+        """Persist one immutable Git receipt separate from the immutable candidate JSON."""
+        candidate = self.get_candidate(snapshot.candidate_id).version
+        if candidate.parent_candidate_id != snapshot.parent_candidate_id:
+            raise StoreIntegrityError("Git snapshot parent ID does not match the candidate lineage")
+        if snapshot.parent_candidate_id is None:
+            if snapshot.parent_commit_id is not None:
+                raise StoreIntegrityError("baseline Git snapshot cannot have a parent commit")
+        else:
+            parent_snapshot = self.get_candidate_git_snapshot(snapshot.parent_candidate_id)
+            if parent_snapshot is None or parent_snapshot.commit_id != snapshot.parent_commit_id:
+                raise StoreIntegrityError("child Git snapshot parent commit is not certified")
+
+        existing = self.get_candidate_git_snapshot(snapshot.candidate_id)
+        if existing is not None:
+            if existing != snapshot:
+                raise StoreIntegrityError("candidate Git snapshot metadata is immutable")
+            return existing
+
+        try:
+            with self._transaction():
+                self._connection.execute(
+                    """
+                    INSERT INTO candidate_git_snapshots (
+                        candidate_id, experiment_id, parent_candidate_id, commit_id,
+                        parent_commit_id, tree_id, diff_digest, changed_paths_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        snapshot.candidate_id,
+                        experiment_id,
+                        snapshot.parent_candidate_id,
+                        snapshot.commit_id,
+                        snapshot.parent_commit_id,
+                        snapshot.tree_id,
+                        snapshot.diff_digest,
+                        json.dumps(
+                            snapshot.changed_paths, ensure_ascii=False, separators=(",", ":")
+                        ),
+                        self._now(),
+                    ),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise StoreIntegrityError(
+                "candidate Git snapshot receipt failed integrity checks"
+            ) from exc
+        return snapshot
+
+    def get_candidate_git_snapshot(
+        self,
+        candidate_id: str,
+    ) -> CandidateGitSnapshotRecord | None:
+        row = self._connection.execute(
+            "SELECT * FROM candidate_git_snapshots WHERE candidate_id = ?",
+            (candidate_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        paths = cast(tuple[str, ...], tuple(json.loads(str(row["changed_paths_json"]))))
+        return CandidateGitSnapshotRecord(
+            candidate_id=str(row["candidate_id"]),
+            parent_candidate_id=(
+                str(row["parent_candidate_id"]) if row["parent_candidate_id"] else None
+            ),
+            commit_id=str(row["commit_id"]),
+            parent_commit_id=str(row["parent_commit_id"]) if row["parent_commit_id"] else None,
+            tree_id=str(row["tree_id"]),
+            diff_digest=str(row["diff_digest"]),
+            changed_paths=paths,
+        )
+
+    def save_final_candidate_freeze(
+        self,
+        experiment_id: str,
+        candidate_id: str,
+    ) -> FinalCandidateFreezeRecord:
+        """Persist a freeze only for the accepted, certified final frontier."""
+        row = self._connection.execute(
+            """
+            SELECT c.tree_digest, c.status, e.state, e.frontier_candidate_id,
+                   s.commit_id, s.tree_id, s.diff_digest
+            FROM candidates c
+            JOIN experiments e ON e.experiment_id = c.experiment_id
+            JOIN candidate_git_snapshots s ON s.candidate_id = c.candidate_id
+            WHERE c.experiment_id = ? AND c.candidate_id = ?
+              AND EXISTS (
+                  SELECT 1 FROM certified_evaluations cert
+                  WHERE cert.experiment_id = c.experiment_id
+                    AND cert.candidate_id = c.candidate_id
+                    AND cert.role = 'gate'
+              )
+            """,
+            (experiment_id, candidate_id),
+        ).fetchone()
+        if (
+            row is None
+            or str(row["status"]) != CandidateStatus.ACCEPTED.value
+            or str(row["state"]) != EvolutionState.COMPLETED.value
+            or str(row["frontier_candidate_id"]) != candidate_id
+        ):
+            raise StoreIntegrityError(
+                "final freeze requires the accepted, gate-certified completed frontier"
+            )
+
+        existing = self.get_final_candidate_freeze(experiment_id, candidate_id)
+        if existing is not None:
+            if (
+                existing.candidate_tree_digest != str(row["tree_digest"])
+                or existing.git_commit != str(row["commit_id"])
+                or existing.git_tree_id != str(row["tree_id"])
+                or existing.diff_digest != str(row["diff_digest"])
+            ):
+                raise StoreIntegrityError("persisted final freeze no longer matches its snapshot")
+            return existing
+
+        record = FinalCandidateFreezeRecord(
+            experiment_id=experiment_id,
+            candidate_id=candidate_id,
+            candidate_tree_digest=str(row["tree_digest"]),
+            git_commit=str(row["commit_id"]),
+            git_tree_id=str(row["tree_id"]),
+            diff_digest=str(row["diff_digest"]),
+            created_at=self._now(),
+        )
+        try:
+            with self._transaction():
+                self._connection.execute(
+                    """
+                    INSERT INTO final_candidate_freezes (
+                        candidate_id, experiment_id, candidate_tree_digest, git_commit,
+                        git_tree_id, diff_digest, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        record.candidate_id,
+                        record.experiment_id,
+                        record.candidate_tree_digest,
+                        record.git_commit,
+                        record.git_tree_id,
+                        record.diff_digest,
+                        record.created_at,
+                    ),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise StoreIntegrityError("final candidate freeze failed integrity checks") from exc
+        return record
+
+    def get_final_candidate_freeze(
+        self,
+        experiment_id: str,
+        candidate_id: str,
+    ) -> FinalCandidateFreezeRecord | None:
+        row = self._connection.execute(
+            "SELECT * FROM final_candidate_freezes WHERE experiment_id = ? AND candidate_id = ?",
+            (experiment_id, candidate_id),
+        ).fetchone()
+        if row is None:
+            return None
+        return FinalCandidateFreezeRecord(
+            experiment_id=str(row["experiment_id"]),
+            candidate_id=str(row["candidate_id"]),
+            candidate_tree_digest=str(row["candidate_tree_digest"]),
+            git_commit=str(row["git_commit"]),
+            git_tree_id=str(row["git_tree_id"]),
+            diff_digest=str(row["diff_digest"]),
+            created_at=str(row["created_at"]),
+        )
+
+    def create_sealed_assessment_authorization(
+        self,
+        experiment_id: str,
+        candidate_id: str,
+        authorization_id: str,
+    ) -> SealedEvaluationAuthorizationRecord:
+        """Record an explicit authorization tied to a persisted final freeze."""
+        frozen = self.get_final_candidate_freeze(experiment_id, candidate_id)
+        if frozen is None:
+            raise StoreIntegrityError("sealed assessment requires a persisted final freeze")
+        existing = self.get_sealed_assessment_authorization(
+            experiment_id,
+            candidate_id,
+            authorization_id,
+        )
+        if existing is not None:
+            if (
+                existing.candidate_tree_digest != frozen.candidate_tree_digest
+                or existing.git_commit != frozen.git_commit
+            ):
+                raise StoreIntegrityError("authorization ID is already bound to another freeze")
+            return existing
+
+        record = SealedEvaluationAuthorizationRecord(
+            authorization_id=authorization_id,
+            experiment_id=experiment_id,
+            candidate_id=candidate_id,
+            candidate_tree_digest=frozen.candidate_tree_digest,
+            git_commit=frozen.git_commit,
+            authorized_at=self._now(),
+        )
+        try:
+            with self._transaction():
+                self._connection.execute(
+                    """
+                    INSERT INTO sealed_assessment_authorizations (
+                        authorization_id, experiment_id, candidate_id,
+                        candidate_tree_digest, git_commit, authorized_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        record.authorization_id,
+                        record.experiment_id,
+                        record.candidate_id,
+                        record.candidate_tree_digest,
+                        record.git_commit,
+                        record.authorized_at,
+                    ),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise StoreIntegrityError(
+                "sealed assessment authorization failed integrity checks"
+            ) from exc
+        return record
+
+    def get_sealed_assessment_authorization(
+        self,
+        experiment_id: str,
+        candidate_id: str,
+        authorization_id: str,
+    ) -> SealedEvaluationAuthorizationRecord | None:
+        row = self._connection.execute(
+            """
+            SELECT * FROM sealed_assessment_authorizations
+            WHERE experiment_id = ? AND candidate_id = ? AND authorization_id = ?
+            """,
+            (experiment_id, candidate_id, authorization_id),
+        ).fetchone()
+        if row is None:
+            return None
+        return SealedEvaluationAuthorizationRecord(
+            authorization_id=str(row["authorization_id"]),
+            experiment_id=str(row["experiment_id"]),
+            candidate_id=str(row["candidate_id"]),
+            candidate_tree_digest=str(row["candidate_tree_digest"]),
+            git_commit=str(row["git_commit"]),
+            authorized_at=str(row["authorized_at"]),
+        )
 
     def get_candidate(self, candidate_id: str) -> CandidateRecord:
         row = self._connection.execute(
