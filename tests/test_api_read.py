@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import sqlite3
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from io import StringIO
 from pathlib import Path
@@ -300,6 +301,12 @@ class ReadOnlyDashboardAPITests(unittest.TestCase):
             self.client.get(f"/api/v1/runs/{experiment_id}/tasks")
             self.client.get(f"/api/v1/runs/{experiment_id}/events")
         self.assertEqual(before, _row_counts(self.database))
+
+    def test_request_store_can_close_on_a_different_worker_thread(self) -> None:
+        store = SQLiteStore(self.database)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            close_result = executor.submit(store.close)
+            close_result.result()
 
 
 def _row_counts(database: Path) -> dict[str, int]:

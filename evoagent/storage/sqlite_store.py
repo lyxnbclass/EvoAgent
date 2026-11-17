@@ -126,6 +126,8 @@ class SQLiteStore:
             database_text,
             timeout=30.0,
             isolation_level=None,
+            # FastAPI can tear down a request-scoped sync dependency on another pool thread.
+            check_same_thread=False,
         )
         self._connection.row_factory = sqlite3.Row
         self._connection.execute("PRAGMA foreign_keys = ON")
