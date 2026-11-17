@@ -1,0 +1,228 @@
+"""FastAPI entry point for the local, read-only experiment dashboard."""
+
+from __future__ import annotations
+
+import os
+import uuid
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Annotated
+
+from fastapi import Depends, FastAPI, Query, Request
+from fastapi import Path as PathParam
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from starlette.middleware.base import RequestResponseEndpoint
+from starlette.responses import Response
+
+from evoagent.api.read_service import DashboardError, DashboardReadService
+from evoagent.api.schemas import (
+    CandidateListResponse,
+    ErrorDetail,
+    ErrorEnvelope,
+    EventListResponse,
+    ExperimentDetail,
+    ExperimentListResponse,
+    GenerationListResponse,
+    RunSummaryResponse,
+    TaskListResponse,
+)
+from evoagent.core.contracts import EvaluationRole, StrategyId
+from evoagent.core.engine_contracts import EvolutionState
+from evoagent.storage.sqlite_store import SQLiteStore, StoreIntegrityError
+
+API_PREFIX = "/api/v1"
+DEFAULT_DATABASE = Path(".evoagent/evoagent.sqlite3")
+_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]*$"
+
+
+def create_app(database: str | Path | None = None) -> FastAPI:
+    database_path = Path(
+        database or os.environ.get("EVOAGENT_DB", str(DEFAULT_DATABASE))
+    ).expanduser()
+
+    app = FastAPI(title="EvoAgent Local API", version="1.0.0")
+    app.state.database_path = database_path
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Content-Type"],
+        allow_credentials=False,
+    )
+
+    @app.middleware("http")
+    async def add_request_id(
+        request: Request,
+        call_next: RequestResponseEndpoint,
+    ) -> Response:
+        request_id = uuid.uuid4().hex
+        request.state.request_id = request_id
+        response = await call_next(request)
+        response.headers["X-Request-ID"] = request_id
+        return response
+
+    @app.exception_handler(DashboardError)
+    async def dashboard_error_handler(request: Request, exc: DashboardError) -> JSONResponse:
+        return _error_response(
+            request,
+            exc.status_code,
+            exc.code,
+            str(exc),
+            exc.details,
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error_handler(
+        request: Request,
+        exc: RequestValidationError,
+    ) -> JSONResponse:
+        errors = [
+            {"location": list(error["loc"]), "message": error["msg"], "type": error["type"]}
+            for error in exc.errors()
+        ]
+        return _error_response(
+            request,
+            422,
+            "VALIDATION_ERROR",
+            "request parameters failed validation",
+            {"errors": errors},
+        )
+
+    @app.exception_handler(StoreIntegrityError)
+    async def integrity_error_handler(request: Request, exc: StoreIntegrityError) -> JSONResponse:
+        return _error_response(
+            request,
+            500,
+            "PERSISTED_DATA_INTEGRITY_ERROR",
+            "persisted experiment data failed integrity validation",
+            {},
+        )
+
+    def store_dependency() -> Iterator[SQLiteStore]:
+        with SQLiteStore(database_path) as store:
+            yield store
+
+    @app.get(f"{API_PREFIX}/health")
+    def health(
+        store: SQLiteStore = Depends(store_dependency),  # noqa: B008
+    ) -> dict[str, object]:
+        return {
+            "data": {
+                "api": "ok",
+                "database": "ok",
+                "worker": _worker_health(store),
+            }
+        }
+
+    @app.get(f"{API_PREFIX}/experiments", response_model=ExperimentListResponse)
+    def list_experiments(
+        store: SQLiteStore = Depends(store_dependency),  # noqa: B008
+        page: Annotated[int, Query(ge=1)] = 1,
+        page_size: Annotated[int, Query(ge=1, le=100)] = 25,
+        strategy: Annotated[StrategyId | None, Query()] = None,
+        status: Annotated[EvolutionState | None, Query()] = None,
+        dataset_id: Annotated[str | None, Query(min_length=1, max_length=96)] = None,
+        search: Annotated[str | None, Query(min_length=1, max_length=100)] = None,
+    ) -> ExperimentListResponse:
+        items, total = DashboardReadService(store).list_experiments(
+            page=page,
+            page_size=page_size,
+            strategy=strategy,
+            status=status,
+            dataset_id=dataset_id,
+            search=search,
+        )
+        return ExperimentListResponse(
+            data=items,
+            page=page,
+            page_size=page_size,
+            total=total,
+        )
+
+    @app.get(
+        f"{API_PREFIX}/experiments/{{experiment_id}}",
+        response_model=ExperimentDetail,
+    )
+    def get_experiment(
+        experiment_id: Annotated[
+            str, PathParam(min_length=1, max_length=96, pattern=_ID_PATTERN)
+        ],
+        store: SQLiteStore = Depends(store_dependency),  # noqa: B008
+    ) -> ExperimentDetail:
+        return DashboardReadService(store).experiment_detail(experiment_id)
+
+    @app.get(f"{API_PREFIX}/runs/{{run_id}}", response_model=RunSummaryResponse)
+    def get_run(
+        run_id: Annotated[str, PathParam(min_length=1, max_length=96, pattern=_ID_PATTERN)],
+        store: SQLiteStore = Depends(store_dependency),  # noqa: B008
+    ) -> RunSummaryResponse:
+        return RunSummaryResponse(data=DashboardReadService(store).run_summary(run_id))
+
+    @app.get(f"{API_PREFIX}/runs/{{run_id}}/generations", response_model=GenerationListResponse)
+    def get_generations(
+        run_id: Annotated[str, PathParam(min_length=1, max_length=96, pattern=_ID_PATTERN)],
+        store: SQLiteStore = Depends(store_dependency),  # noqa: B008
+    ) -> GenerationListResponse:
+        return GenerationListResponse(data=DashboardReadService(store).generations(run_id))
+
+    @app.get(f"{API_PREFIX}/runs/{{run_id}}/candidates", response_model=CandidateListResponse)
+    def get_candidates(
+        run_id: Annotated[str, PathParam(min_length=1, max_length=96, pattern=_ID_PATTERN)],
+        store: SQLiteStore = Depends(store_dependency),  # noqa: B008
+    ) -> CandidateListResponse:
+        return CandidateListResponse(data=DashboardReadService(store).candidates(run_id))
+
+    @app.get(f"{API_PREFIX}/runs/{{run_id}}/tasks", response_model=TaskListResponse)
+    def get_tasks(
+        run_id: Annotated[str, PathParam(min_length=1, max_length=96, pattern=_ID_PATTERN)],
+        store: SQLiteStore = Depends(store_dependency),  # noqa: B008
+        page: Annotated[int, Query(ge=1)] = 1,
+        page_size: Annotated[int, Query(ge=1, le=500)] = 100,
+        role: Annotated[EvaluationRole | None, Query()] = None,
+    ) -> TaskListResponse:
+        service = DashboardReadService(store)
+        rows = service.task_outcomes(run_id, role=role)
+        start = (page - 1) * page_size
+        return TaskListResponse(
+            data=rows[start : start + page_size],
+            page=page,
+            page_size=page_size,
+            total=len(rows),
+        )
+
+    @app.get(f"{API_PREFIX}/runs/{{run_id}}/events", response_model=EventListResponse)
+    def get_events(
+        run_id: Annotated[str, PathParam(min_length=1, max_length=96, pattern=_ID_PATTERN)],
+        store: SQLiteStore = Depends(store_dependency),  # noqa: B008
+    ) -> EventListResponse:
+        return EventListResponse(data=DashboardReadService(store).events(run_id))
+
+    return app
+
+
+def _error_response(
+    request: Request,
+    status_code: int,
+    code: str,
+    message: str,
+    details: dict[str, object],
+) -> JSONResponse:
+    request_id = getattr(request.state, "request_id", "unavailable")
+    envelope = ErrorEnvelope(
+        error=ErrorDetail(
+            code=code,
+            message=message,
+            details=details,
+            request_id=request_id,
+        )
+    )
+    return JSONResponse(status_code=status_code, content=envelope.model_dump(mode="json"))
+
+
+def _worker_health(store: SQLiteStore) -> str:
+    return "not_configured"
+
+
+app = create_app()

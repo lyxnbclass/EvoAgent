@@ -64,6 +64,8 @@ class ExperimentCheckpoint:
     manifest_hash: str
     comparability_key: str
     last_error: str | None
+    created_at: str
+    updated_at: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -958,6 +960,8 @@ class SQLiteStore:
             manifest_hash=str(row["manifest_hash"]),
             comparability_key=str(row["comparability_key"]),
             last_error=str(row["last_error"]) if row["last_error"] else None,
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
         )
 
     def list_experiments(self) -> tuple[ExperimentCheckpoint, ...]:
