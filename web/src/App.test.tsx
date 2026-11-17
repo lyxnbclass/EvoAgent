@@ -74,6 +74,7 @@ function jsonResponse(payload: unknown): Response {
 
 beforeEach(() => {
   window.history.replaceState(null, "", "/experiments");
+  window.localStorage.clear();
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url.includes("/experiments?page_size=100")) return jsonResponse(experiments);
@@ -105,6 +106,7 @@ beforeEach(() => {
 
 afterEach(() => {
   window.history.replaceState(null, "", "/");
+  window.localStorage.clear();
 });
 
 describe("read-only dashboard pages", () => {
@@ -113,6 +115,23 @@ describe("read-only dashboard pages", () => {
     expect(await screen.findByRole("heading", { name: "Experiments" })).toBeInTheDocument();
     expect(await screen.findByText("PPC + regularization")).toBeInTheDocument();
     expect(screen.getByText("demo-hill-climb")).toBeInTheDocument();
+  });
+
+  it("switches languages and keeps the selected language across pages", async () => {
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Experiments" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Switch to Chinese" }));
+    expect(await screen.findByRole("heading", { name: "实验" })).toBeInTheDocument();
+    expect(window.localStorage.getItem("evoagent-language")).toBe("zh");
+    expect(document.documentElement.lang).toBe("zh-CN");
+
+    fireEvent.click(screen.getByRole("link", { name: "策略对照" }));
+    expect(await screen.findByRole("heading", { name: "策略对照" })).toBeInTheDocument();
+    expect(await screen.findByText("已选 3 条")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "切换为英文" }));
+    expect(await screen.findByRole("heading", { name: "Strategy comparison" })).toBeInTheDocument();
+    expect(window.localStorage.getItem("evoagent-language")).toBe("en");
   });
 
   it("shows N/A for unknown usage and displays reserve on run detail", async () => {

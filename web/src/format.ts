@@ -16,11 +16,11 @@ export function compactHash(value: string): string {
   return value.length > 25 ? `${value.slice(0, 17)}…${value.slice(-6)}` : value;
 }
 
-export function formatDate(value: string): string {
+export function formatDate(value: string, language: "en" | "zh" = "en"): string {
   const date = new Date(value);
   return Number.isNaN(date.valueOf())
     ? value
-    : new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(date);
+    : new Intl.DateTimeFormat(language === "zh" ? "zh-CN" : "en-US", { dateStyle: "medium", timeStyle: "short" }).format(date);
 }
 
 export function strategyLabel(strategy: string): string {

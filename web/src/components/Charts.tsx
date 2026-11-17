@@ -1,11 +1,13 @@
 import type { ComparisonRun, Generation } from "../api";
 import { formatPercent, strategyLabel } from "../format";
+import { useI18n } from "../i18n";
 
 type ScoreBarsProps = { runs: ComparisonRun[] };
 
 export function ScoreBars({ runs }: ScoreBarsProps) {
+  const { t } = useI18n();
   return (
-    <div className="score-bars" role="img" aria-label="Certified Gate pass rates by strategy">
+    <div className="score-bars" role="img" aria-label={t("Certified Gate pass rates by strategy")}>
       {runs.map((run) => {
         const score = run.gate_score.score;
         return (
@@ -16,8 +18,8 @@ export function ScoreBars({ runs }: ScoreBarsProps) {
                 <span className="score-bar-fill" style={{ height: `${Math.max(0, Math.min(100, score * 100))}%` }} />
               )}
             </div>
-            <strong>{strategyLabel(run.strategy)}</strong>
-            <small>{run.gate_score.successes}/{run.gate_score.task_count} Gate tasks</small>
+            <strong>{t(strategyLabel(run.strategy))}</strong>
+            <small>{run.gate_score.successes}/{run.gate_score.task_count} {t("Gate tasks")}</small>
           </div>
         );
       })}
@@ -29,6 +31,7 @@ export type ScoreSeries = { id: string; label: string; generations: Generation[]
 type GenerationChartProps = { series: ScoreSeries[] };
 
 export function GenerationChart({ series }: GenerationChartProps) {
+  const { t } = useI18n();
   const points = series.flatMap(({ id, generations }) =>
     generations.flatMap((generation) =>
       generation.candidates.flatMap((candidate) => {
@@ -56,9 +59,9 @@ export function GenerationChart({ series }: GenerationChartProps) {
   return (
     <div className="line-chart-wrap">
       {points.length === 0 ? (
-        <div className="chart-empty">No certified Gate scores are available for this selection.</div>
+        <div className="chart-empty">{t("No certified Gate scores are available for this selection.")}</div>
       ) : (
-        <svg viewBox={`0 0 ${width} ${height}`} role="img" aria-label="Persisted candidate Gate scores by generation">
+        <svg viewBox={`0 0 ${width} ${height}`} role="img" aria-label={t("Persisted candidate Gate scores by generation")}>
           {[0, 0.25, 0.5, 0.75, 1].map((tick) => {
             const y = top + chartHeight * (1 - tick);
             return (
@@ -73,7 +76,7 @@ export function GenerationChart({ series }: GenerationChartProps) {
             return (
               <g key={generation}>
                 <line x1={x} x2={x} y1={top} y2={height - bottom} className="chart-grid chart-grid-vertical" />
-                <text x={x} y={height - 12} textAnchor="middle" className="chart-axis-label">Gen {generation}</text>
+                <text x={x} y={height - 12} textAnchor="middle" className="chart-axis-label">{t("Gen {{generation}}", { generation })}</text>
               </g>
             );
           })}
@@ -97,7 +100,7 @@ export function GenerationChart({ series }: GenerationChartProps) {
             const label = series[seriesIndex]?.label ?? point.runId;
             return (
               <circle key={`${point.runId}-${point.candidateId}`} cx={x} cy={y} r="4.5" fill={palette[seriesIndex % palette.length]}>
-                <title>{`${label} · generation ${point.generation} · ${formatPercent(point.score)}`}</title>
+                <title>{t("{{label}} · generation {{generation}} · {{score}}", { label, generation: point.generation, score: formatPercent(point.score) })}</title>
               </circle>
             );
           })}
@@ -106,13 +109,14 @@ export function GenerationChart({ series }: GenerationChartProps) {
       <div className="chart-legend">
         {series.map((item, index) => <span key={item.id}><i style={{ backgroundColor: palette[index % palette.length] }} />{item.label}</span>)}
       </div>
-      <small className="chart-note">Each point is a persisted certified Gate score; unmeasured candidates are omitted.</small>
+      <small className="chart-note">{t("Each point is a persisted certified Gate score; unmeasured candidates are omitted.")}</small>
     </div>
   );
 }
 
 export function MiniGenerationChart({ generations }: { generations: Generation[] }) {
-  return <GenerationChart series={[{ id: "detail", label: "Gate score", generations }]} />;
+  const { t } = useI18n();
+  return <GenerationChart series={[{ id: "detail", label: t("Gate score"), generations }]} />;
 }
 
 export function strategyName(strategy: string): string {

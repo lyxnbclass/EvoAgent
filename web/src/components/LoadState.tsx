@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import type { ApiRequestError } from "../api";
+import { useI18n } from "../i18n";
 
 type LoadStateProps = {
   loading: boolean;
@@ -12,11 +13,12 @@ type LoadStateProps = {
 };
 
 export function LoadState({ loading, error, retry, empty = false, emptyTitle = "No records to display", emptyMessage = "There is no persisted data available for this view.", children }: LoadStateProps) {
+  const { t } = useI18n();
   if (loading) {
     return (
       <div className="state-card" role="status" aria-live="polite">
         <span className="spinner" aria-hidden="true" />
-        <span>Loading persisted experiment data…</span>
+        <span>{t("Loading persisted experiment data…")}</span>
       </div>
     );
   }
@@ -25,17 +27,20 @@ export function LoadState({ loading, error, retry, empty = false, emptyTitle = "
     const fields = Array.isArray(differingFields)
       ? differingFields.filter((item): item is string => typeof item === "string")
       : [];
+    const message = error.message.startsWith("Request failed (")
+      ? t("Request failed ({{status}}).", { status: error.status })
+      : t(error.message);
     return (
       <div className="state-card state-error" role="alert">
         <div>
-          <strong>{error.message}</strong>
+          <strong>{message}</strong>
           {fields.length > 0 && (
-            <p>Different evaluation fields: {fields.join(", ")}</p>
+            <p>{t("Different evaluation fields: {{fields}}", { fields: fields.join(", ") })}</p>
           )}
-          {error.code && <small>API code: {error.code}</small>}
+          {error.code && <small>{t("API code: {{code}}", { code: error.code })}</small>}
         </div>
         <button className="button button-secondary" onClick={retry} type="button">
-          Retry
+          {t("Retry")}
         </button>
       </div>
     );
@@ -43,8 +48,8 @@ export function LoadState({ loading, error, retry, empty = false, emptyTitle = "
   if (empty) {
     return (
       <div className="state-card state-empty">
-        <strong>{emptyTitle}</strong>
-        <p>{emptyMessage}</p>
+        <strong>{t(emptyTitle)}</strong>
+        <p>{t(emptyMessage)}</p>
       </div>
     );
   }
