@@ -5,6 +5,9 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections.abc import Iterable
+from dataclasses import dataclass
+from difflib import SequenceMatcher
+from hashlib import sha256
 
 
 class MutationPathError(ValueError):
@@ -25,6 +28,15 @@ _WINDOWS_RESERVED_NAMES = {
 }
 _CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]")
 _INVALID_WINDOWS_CHARACTERS = re.compile(r'[<>"|]')
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateDiffSummary:
+    """Exact content diff identity and size, independent of Git commit metadata."""
+
+    changed_paths: tuple[str, ...]
+    changed_lines: int
+    fingerprint: str
 
 
 def _validated_parts(path: str, *, allow_pattern: bool) -> tuple[str, ...]:
@@ -120,16 +132,61 @@ def validate_candidate_changes(
     }
     if unauthorized:
         raise MutationPathError("candidate snapshot includes a path outside the configured surface")
-    changed = tuple(
+    diff = candidate_diff_summary(parent_files, candidate_files)
+    if not diff.changed_paths:
+        raise MutationPathError("candidate does not change any files")
+    return diff.changed_paths
+
+
+def candidate_diff_summary(
+    parent_files: dict[str, str],
+    candidate_files: dict[str, str],
+) -> CandidateDiffSummary:
+    """Measure line edits and hash the byte-exact old/new contents for changed paths."""
+    paths = validate_candidate_file_paths(set(parent_files) | set(candidate_files))
+    changed_paths = tuple(
         sorted(
             path
-            for path in set(parent_files) | set(candidate_files)
+            for path in paths
             if parent_files.get(path) != candidate_files.get(path)
         )
     )
-    if not changed:
-        raise MutationPathError("candidate does not change any files")
-    return changed
+    changed_lines = 0
+    fingerprint_fields = bytearray(b"evoagent.exact-candidate-diff.v1\0")
+    for path in changed_paths:
+        old_content = parent_files.get(path)
+        new_content = candidate_files.get(path)
+        _append_fingerprint_field(fingerprint_fields, path.encode("utf-8"))
+        _append_fingerprint_field(
+            fingerprint_fields,
+            b"\x00" if old_content is None else b"\x01" + old_content.encode("utf-8"),
+        )
+        _append_fingerprint_field(
+            fingerprint_fields,
+            b"\x00" if new_content is None else b"\x01" + new_content.encode("utf-8"),
+        )
+        old_lines = [] if old_content is None else old_content.splitlines(keepends=True)
+        new_lines = [] if new_content is None else new_content.splitlines(keepends=True)
+        for tag, old_start, old_end, new_start, new_end in SequenceMatcher(
+            a=old_lines,
+            b=new_lines,
+            autojunk=False,
+        ).get_opcodes():
+            if tag in {"delete", "replace"}:
+                changed_lines += old_end - old_start
+            if tag in {"insert", "replace"}:
+                changed_lines += new_end - new_start
+    return CandidateDiffSummary(
+        changed_paths=changed_paths,
+        changed_lines=changed_lines,
+        fingerprint=f"sha256:{sha256(fingerprint_fields).hexdigest()}",
+    )
+
+
+def _append_fingerprint_field(target: bytearray, value: bytes) -> None:
+    """Length-prefix values so exact diff fields cannot collide by concatenation."""
+    target.extend(len(value).to_bytes(8, "big"))
+    target.extend(value)
 
 
 def default_candidate_file_path(configured_path: str) -> str:

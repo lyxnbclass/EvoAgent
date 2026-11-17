@@ -1,6 +1,6 @@
 # EvoAgent — 验收进度
 
-**当前结论：M3 lesson 持久化隔离修复及复测通过（2026-11-16）。** M0、M1、M2、M3 均已验收。M3 全量 pytest 为 64 passed、2 skipped；跳过项是当前 Windows 权限无法创建真实 symlink/junction 的 M2 测试。M3 仅使用确定性 fixture，没有运行模型生成代码、用户任务代码或真实模型调用。DEMO 指标是合成行为，不代表真实编码性能提升。
+**当前结论：M4 预算修复与回归复测通过（2026-11-17）。** M0–M4 均已验收。修复后全量 pytest 为 84 passed、1 skipped；唯一跳过项是当前 Windows 权限无法创建真实 symlink 的 M2 测试。HC、PPC、PPC+regularization 对照只使用确定性 DEMO fixture，未运行模型生成代码、用户任务代码或真实模型调用；DEMO 指标不代表真实编码性能提升。
 
 | 里程碑 | 状态 | 验收证据 |
 |---|---|---|
@@ -8,7 +8,7 @@
 | M1 | 验收通过 | 32 项测试通过。Ruff、MyPy、compileall、git diff --check 通过。DEMO 生成 Accepted/Rejected 版本，SQLite 中有 5 个 attempt 和 5 条唯一认证结果。 |
 | M2 | 验收通过 | 全量 pytest 58 passed、2 skipped；Ruff、MyPy、compileall、diff 检查通过。固定容器 smoke 退出码 0，隔离报告通过，清理后无容器残留。真实 symlink 创建受 Windows 权限限制，确定性拒绝测试通过；真实 junction 在提升权限测试中通过。 |
 | M3 | 验收通过 | 修复 lesson 必须由匹配的已完成 Train probe attempt 支持，且在读取策略上下文前重验。全量 pytest 64 passed、2 skipped；Ruff、MyPy、compileall、diff 检查通过。独立新库 DEMO：4 个 Train 探针、2 次 Compose、9 个 attempt、5 条唯一认证；两处恢复断点均通过。 |
-| M4 | 未开始 | — |
+| M4 | 验收通过 | 在原 M4 验收上补修 wall-time 截止与 token 启动前预检。全量 pytest 84 passed、1 skipped；Ruff、mypy、compileall、diff 检查通过。复测了 1 秒 / 0.4 秒慢评测取消、max_tokens=1 零 attempt、stop/reserve、部分用量、重试恢复、5/6 attempt 对照及过滤开关对照。 |
 | M5a | 未开始 | — |
 | M5b | 未开始 | — |
 | M6 | 未开始 | — |
@@ -129,10 +129,39 @@
 
 **M3 结论：** PLAN.md 的 M3 Gate 已验证，lesson 持久化来源隔离修复及恢复验证通过。M3 使用确定性 harness-level Propose–Probe–Compose；本轮没有实现 M4 正则化、资源预算强制，也没有实现 API/Web/Worker 或真实模型执行。Windows 无法创建真实 symlink/junction 的限制已如实披露，确定性安全拒绝用例通过。
 
+## M4 实现与验收
+
+- **正则化消融：** PPC 配置可启用 `max_changed_files`、`max_changed_lines` 和精确 diff 去重；普通 PPC 不启用这些过滤。候选变更在 Gate 评测前校验，按路径、旧内容和新内容的精确字节计算 SHA-256 fingerprint。已见过的相同 diff、超出文件/行数上限、以及不安全变更都会被拒绝，并将可追溯原因保存在候选记录中；被过滤候选不进入 Gate 认证。
+- **预算机制：** 在创建 attempt 和调用 evaluator 前检查 token、wall-time、attempt 与 generation 预算。评测器可提供本次预算用量上界；否则 `reserve` 按每个可能缺失的 input/output 字段计入预算，`stop` 在没有上界时于启动前拒绝。默认策略为 `reserve`，每个未知字段预留 1,024 tokens。reserve 只参与预算核算，实测缺失值仍显示 `N/A`。失败重试各占一个 attempt 和一笔相应预算；已完成 attempt 从 SQLite 复用，恢复不会重复创建探针或再次扣同一 attempt。
+- **wall-time 截止：** 启动每次评测前，以已持久化 attempt 用量计算剩余秒数并传入独立 evaluator worker。worker 自带截止 watchdog；超时时父进程终止并回收 worker，将 attempt 记为失败且不生成认证。1 秒上限、每次 sleep 0.4 秒的复测启动 3 个 attempt：前 2 个完成，第 3 个超时失败，没有第三条认证。
+- **开销归一：** summary 将 Train 评测记录为 search 开销、Gate 评测记录为 final evaluation 开销，分别报告 attempts、wall time、input/output tokens、reserve 和 cost；全局预算使用量汇总两类。DEMOs 的 token/cost 原始字段缺失，因此显示 `N/A`，预算只计显式 reserve。
+- **评分与 M3 保持：** Hill Climb、PPC、PPC+regularization 继续走同一个冻结 Gate scorer。对照 DEMO 的 `score_comparability_key` 相同，run manifest hash 各不相同。M3 恢复断点、Train lesson 来源/证据验证和认证幂等测试均包含在本轮全量回归中；M4 未改变这些边界。
+- **三配置 DEMO：** `.evoagent/m4-repair-ablation.sqlite3` 中三个实验均完成：Hill Climb 5 attempts / 5 certified evaluations，PPC 9 / 5，PPC+regularization 9 / 5。三者共享 score key `sha256:4722954b1ffbd218d52c30480e6a2fdbf3edded5fd35c0cc8b48d1e147d05b1f`，run manifest hashes 不同。SQLite `PRAGMA integrity_check` 返回 `ok`，共有 3 个 experiment、23 个 attempts、15 条 certifications；Train/Gate 分桶及 reserve 与缺失用量均按预期显示。
+- **过滤开关对照：** 同一父版本、数据集、seed、预算、候选序列下，两个 PPC 实验都完成 6 个 Train probe（含 baseline 共 7 个 Train attempts）。关闭过滤时 Gate 实际 attempt 为 3（含 baseline）；启用过滤时为 2。启用组将 generation 2 精确重复 diff 和 generation 3 超过 2 行上限的候选写为 INVALID，原因分别包含 `exact duplicate diff` 和 `max_changed_lines exceeded`；合法 generation 1 改动仍进入 Gate。未过滤组对 generation 2 的同树候选复用既有认证，所以重复过滤本身没有再减少一次物理 Gate 调用；少掉的 1 次实际调用来自超限候选。
+- **报告预算对照：** CLI summary 展示 `max_tokens`、`max_wall_seconds`、`max_attempts`、`max_generations`、未知用量策略与 reserve。三配置 DEMO 报告“Gate scores comparable: yes / Search budgets identical: yes”。另以 `max_attempts=5` 与 `6` 运行对照，两者 comparability key 相同，CLI 报告预算不同。
+
+### M4 实际验证命令与结果
+
+环境：Windows、仓库 `.venv`、Python 3.14.6。
+
+| 命令 | 结果 |
+|---|---|
+| `\.venv\Scripts\python.exe -m pytest -q -rs --junitxml=.evoagent\m4-repair-pytest.xml` | PASS — 84 passed、1 skipped，651.66 秒。唯一跳过：Windows `[WinError 1314]` 无法创建真实 symlink；M2 确定性拒绝用例通过。JUnit 报告保存在新文件 `.evoagent/m4-repair-pytest.xml`。 |
+| `\.venv\Scripts\python.exe -m ruff check .` | PASS — All checks passed |
+| `\.venv\Scripts\python.exe -m mypy evoagent` | PASS — 26 个源文件无类型问题 |
+| `\.venv\Scripts\python.exe -m compileall -q evoagent tests` | PASS — 退出码 0 |
+| `git -c core.fsmonitor=false diff --check` | PASS — 无空白错误 |
+| `\.venv\Scripts\python.exe -m evoagent ablation-demo --db .evoagent\m4-repair-ablation.sqlite3` | PASS — 三配置均完成；Gate 分数可比、预算相同；共享 score key、run manifest 各异；SQLite integrity check 为 `ok`。 |
+| `\.venv\Scripts\python.exe -m pytest tests/test_m4.py::M4RegularizationTests::test_filter_toggle_uses_same_inputs_and_reduces_gate_attempts -q` | PASS — 1 passed；Train probes 6/6、Train attempts 7/7、Gate attempts 3/2，超限与重复候选拒绝原因落库。 |
+
+**限制：** deadline 能终止并回收 evaluator worker 本身；当前执行器不对 evaluator 另外创建的子进程建立 Windows Job Object / 进程树约束。M4 只运行不会创建子进程的确定性 fixture，不能据此声称未来任意 evaluator 或真实任务的子进程也能被一并清理；真实任务执行仍未启用。Windows symlink 用例仍因权限被跳过。
+
+**M4 结论：** PLAN.md 的 M4 Gate 已复测通过。此轮只处理 M4 预算与报告，不开始 M5 API/Web/Worker，也不执行真实模型或生成代码。确定性 DEMO 只证明状态机、过滤器、预算与持久化记录行为，不构成性能提升结论。
+
 ## Git 与范围边界
 
 M0 初始提交为 `3efe2f814870ad493eef47c165f673e3e237d092`，M1 最终验收基线为 `4339aa72446ce1af2151fd31e9639f4007cea8de`（`fix: finalize M1 recovery and certification integrity`）。M1 运行生成的 SQLite 文件在 Git 忽略的 `.evoagent/` 目录中。
 
 ## 后续里程碑（仅摘要）
 
-M3 已验收。尚未开始 M4；M2/M3 未运行真实 LLM、外部 benchmark 或任何用户/模型生成命令；Web/API 仍按计划留在 M5。本轮停留在 `feat/m3-ppc-strategy`，未暂存或提交。
+M4 已验收。尚未开始 M5a；M2–M4 未运行真实 LLM、外部 benchmark 或任何用户/模型生成命令；Web/API 仍按计划留在 M5。本轮停留在 `feat/m4-regularization-budgets`，未暂存或提交。

@@ -28,6 +28,13 @@ class StrategyId(StrEnum):
     PPC = "ppc"
 
 
+class UnknownTokenPolicy(StrEnum):
+    """How a run accounts for token counters that an evaluator did not report."""
+
+    STOP = "stop"
+    RESERVE = "reserve"
+
+
 class TargetId(StrEnum):
     APPROVED_CODING_AGENT = "approved-coding-agent"
 
@@ -198,6 +205,8 @@ class BudgetLimits(ContractModel):
     max_attempts: int = Field(strict=True, ge=1, le=1_000)
     max_wall_seconds: int = Field(strict=True, ge=1, le=86_400)
     max_tokens: int = Field(strict=True, ge=1, le=10_000_000)
+    unknown_token_policy: UnknownTokenPolicy = UnknownTokenPolicy.RESERVE
+    unknown_token_reserve: int = Field(default=1_024, strict=True, ge=1, le=100_000)
 
     @model_validator(mode="after")
     def reserve_baseline_and_generation_attempts(self) -> BudgetLimits:
@@ -213,8 +222,17 @@ class HillClimbOptions(ContractModel):
     max_candidate_variants: int = Field(default=1, strict=True, ge=1, le=10)
 
 
+class RegularizationOptions(ContractModel):
+    """Candidate filters for the PPC ablation; disabled on the plain PPC config."""
+
+    enabled: bool = False
+    max_changed_files: int = Field(default=10, strict=True, ge=1, le=1_000)
+    max_changed_lines: int = Field(default=500, strict=True, ge=1, le=100_000)
+
+
 class PPCOptions(ContractModel):
     probe_count: int = Field(default=2, strict=True, ge=2, le=10)
+    regularization: RegularizationOptions = Field(default_factory=RegularizationOptions)
 
 
 type StrategyOptions = HillClimbOptions | PPCOptions
@@ -369,6 +387,7 @@ class EvaluationAttempt(ContractModel):
     role: EvaluationRole
     status: AttemptStatus
     task_results: tuple[TaskResult, ...] = ()
+    wall_seconds: float | None = Field(default=None, ge=0.0)
 
 
 class CertifiedEvaluation(ContractModel):

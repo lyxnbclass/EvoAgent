@@ -1656,7 +1656,7 @@ class SQLiteStore:
             raise StoreIntegrityError("evaluation attempt task IDs must be unique")
         with self._transaction():
             row = self._connection.execute(
-                "SELECT evaluation_key, role, status, task_results_json "
+                "SELECT * "
                 "FROM evaluation_attempts WHERE attempt_id = ?",
                 (attempt_id,),
             ).fetchone()
@@ -1676,15 +1676,10 @@ class SQLiteStore:
                     raise StoreIntegrityError(
                         "a completed evaluation attempt cannot be replaced with other results"
                     )
-                return EvaluationAttempt(
-                    attempt_id=attempt_id,
-                    evaluation_key=str(row["evaluation_key"]),
-                    role=role,
-                    status=AttemptStatus.COMPLETED,
-                    task_results=stored_results,
-                )
+                return self._attempt_from_row(row, stored_results)
             if current_status is not AttemptStatus.RUNNING:
                 raise StoreIntegrityError("only a running attempt can be completed")
+            finished_at = self._now()
             cursor = self._connection.execute(
                 """
                 UPDATE evaluation_attempts
@@ -1694,20 +1689,20 @@ class SQLiteStore:
                 (
                     AttemptStatus.COMPLETED.value,
                     self._dump_json([result.model_dump(mode="json") for result in results]),
-                    self._now(),
+                    finished_at,
                     attempt_id,
                     AttemptStatus.RUNNING.value,
                 ),
             )
             if cursor.rowcount != 1:
                 raise StoreIntegrityError("evaluation attempt completion lost its running lease")
-        return EvaluationAttempt(
-            attempt_id=attempt_id,
-            evaluation_key=str(row["evaluation_key"]),
-            role=role,
-            status=AttemptStatus.COMPLETED,
-            task_results=results,
-        )
+            completed_row = self._connection.execute(
+                "SELECT * FROM evaluation_attempts WHERE attempt_id = ?",
+                (attempt_id,),
+            ).fetchone()
+        if completed_row is None:
+            raise StoreIntegrityError("completed evaluation attempt disappeared")
+        return self._attempt_from_row(completed_row, results)
 
     def fail_attempt(self, attempt_id: str, error: str) -> None:
         with self._transaction():
@@ -1778,13 +1773,7 @@ class SQLiteStore:
             json.loads(str(row["task_results_json"])) if row["task_results_json"] else [],
         )
         results = tuple(TaskResult.model_validate(item) for item in raw_results)
-        return EvaluationAttempt(
-            attempt_id=str(row["attempt_id"]),
-            evaluation_key=str(row["evaluation_key"]),
-            role=EvaluationRole(str(row["role"])),
-            status=AttemptStatus.COMPLETED,
-            task_results=results,
-        )
+        return self._attempt_from_row(row, results)
 
     def count_attempts(self, experiment_id: str) -> int:
         row = self._connection.execute(
@@ -1806,15 +1795,32 @@ class SQLiteStore:
                 json.loads(str(row["task_results_json"])) if row["task_results_json"] else [],
             )
             attempts.append(
-                EvaluationAttempt(
-                    attempt_id=str(row["attempt_id"]),
-                    evaluation_key=str(row["evaluation_key"]),
-                    role=EvaluationRole(str(row["role"])),
-                    status=AttemptStatus(str(row["status"])),
-                    task_results=tuple(TaskResult.model_validate(item) for item in raw_results),
+                self._attempt_from_row(
+                    row,
+                    tuple(TaskResult.model_validate(item) for item in raw_results),
                 )
             )
         return tuple(attempts)
+
+    @staticmethod
+    def _attempt_from_row(
+        row: sqlite3.Row,
+        task_results: tuple[TaskResult, ...],
+    ) -> EvaluationAttempt:
+        finished_at = row["finished_at"]
+        wall_seconds: float | None = None
+        if finished_at is not None:
+            started = datetime.fromisoformat(str(row["started_at"]))
+            finished = datetime.fromisoformat(str(finished_at))
+            wall_seconds = max(0.0, (finished - started).total_seconds())
+        return EvaluationAttempt(
+            attempt_id=str(row["attempt_id"]),
+            evaluation_key=str(row["evaluation_key"]),
+            role=EvaluationRole(str(row["role"])),
+            status=AttemptStatus(str(row["status"])),
+            task_results=task_results,
+            wall_seconds=wall_seconds,
+        )
 
     def find_certification(self, evaluation_key: str) -> StoredCertification | None:
         row = self._connection.execute(
