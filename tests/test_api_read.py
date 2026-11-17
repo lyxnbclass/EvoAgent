@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from evoagent.api.app import create_app
 from evoagent.core.contracts import StrategyId
 from evoagent.core.engine import EvolutionEngine
+from evoagent.core.hashing import canonical_sha256
 from evoagent.fixtures import demo_experiment
 from evoagent.storage.sqlite_store import SQLiteStore
 
@@ -117,6 +118,29 @@ class ReadOnlyDashboardAPITests(unittest.TestCase):
         self.assertEqual(body["code"], "NOT_FOUND")
         self.assertEqual(body["message"], "experiment was not found")
         self.assertEqual(response.headers["X-Request-ID"], body["request_id"])
+
+    def test_health_and_job_polling_are_read_only_and_hide_worker_error_text(self) -> None:
+        health = self.client.get("/api/v1/health")
+        self.assertEqual(health.status_code, 200)
+        self.assertEqual(health.json()["data"]["worker"]["status"], "offline")
+
+        with SQLiteStore(self.database) as store:
+            experiment_id = store.list_experiments()[0].experiment_id
+            request_fingerprint = canonical_sha256({"experiment_id": experiment_id})
+            job, _ = store.enqueue_job(
+                experiment_id,
+                operation="run",
+                idempotency_key="api-job-read",
+                request_fingerprint=request_fingerprint,
+            )
+            store.claim_next_job("api-worker", process_id=1001)
+            store.fail_job(job.job_id, "api-worker", "Bearer secret-value")
+
+        response = self.client.get(f"/api/v1/jobs/{job.job_id}")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "failed")
+        self.assertEqual(response.json()["error"], "job failed; consult local worker logs")
+        self.assertNotIn("secret-value", response.text)
 
     def test_get_endpoints_do_not_mutate_persisted_experiment_records(self) -> None:
         before = _row_counts(self.database)

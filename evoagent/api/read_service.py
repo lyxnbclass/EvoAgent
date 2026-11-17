@@ -13,6 +13,7 @@ from evoagent.api.schemas import (
     ExperimentDetail,
     ExperimentListItem,
     GenerationView,
+    JobView,
     RunSummary,
     ScoreSummary,
     TaskOutcomeView,
@@ -152,6 +153,32 @@ class DashboardReadService:
             gate_score=self._gate_score(checkpoint, checkpoint.frontier_candidate_id),
             usage=self._usage(checkpoint),
             last_error=checkpoint.last_error,
+        )
+
+    def job(self, job_id: str) -> JobView:
+        try:
+            job = self.store.get_job(job_id)
+        except KeyError as exc:
+            raise DashboardError(
+                "NOT_FOUND",
+                "job was not found",
+                status_code=404,
+            ) from exc
+        safe_error = None
+        if job.status.value == "failed":
+            safe_error = "job failed; consult local worker logs"
+        elif job.status.value == "interrupted":
+            safe_error = "worker lease expired; the persisted checkpoint needs recovery"
+        return JobView(
+            job_id=job.job_id,
+            experiment_id=job.experiment_id,
+            status=job.status.value,
+            attempt_number=job.attempt_number,
+            stage_checkpoint=job.stage_checkpoint,
+            heartbeat_at=job.heartbeat_at,
+            created_at=job.created_at,
+            updated_at=job.updated_at,
+            error=safe_error,
         )
 
     def candidates(self, experiment_id: str) -> tuple[CandidateView, ...]:

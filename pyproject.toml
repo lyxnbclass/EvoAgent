@@ -26,6 +26,7 @@ dev = [
 
 [project.scripts]
 evoagent = "evoagent.cli:main"
+evoagent-worker = "evoagent.worker:main"
 
 [tool.setuptools.packages.find]
 include = ["evoagent*"]

@@ -434,7 +434,7 @@ class EvolutionEngineTests(unittest.TestCase):
             store._connection.execute(f"PRAGMA user_version = {old_version}")
 
         with SQLiteStore(database) as store:
-            self.assertEqual(store._connection.execute("PRAGMA user_version").fetchone()[0], 8)
+            self.assertEqual(store._connection.execute("PRAGMA user_version").fetchone()[0], 9)
             self.assertIsNotNone(
                 store._connection.execute(
                     "SELECT name FROM sqlite_master WHERE type='table' "

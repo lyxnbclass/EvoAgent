@@ -25,6 +25,7 @@ from evoagent.api.schemas import (
     ExperimentDetail,
     ExperimentListResponse,
     GenerationListResponse,
+    JobView,
     RunSummaryResponse,
     TaskListResponse,
 )
@@ -199,6 +200,13 @@ def create_app(database: str | Path | None = None) -> FastAPI:
     ) -> EventListResponse:
         return EventListResponse(data=DashboardReadService(store).events(run_id))
 
+    @app.get(f"{API_PREFIX}/jobs/{{job_id}}", response_model=JobView)
+    def get_job(
+        job_id: Annotated[str, PathParam(min_length=1, max_length=96, pattern=_ID_PATTERN)],
+        store: SQLiteStore = Depends(store_dependency),  # noqa: B008
+    ) -> JobView:
+        return DashboardReadService(store).job(job_id)
+
     return app
 
 
@@ -221,8 +229,13 @@ def _error_response(
     return JSONResponse(status_code=status_code, content=envelope.model_dump(mode="json"))
 
 
-def _worker_health(store: SQLiteStore) -> str:
-    return "not_configured"
+def _worker_health(store: SQLiteStore) -> dict[str, str | None]:
+    status = store.worker_health()
+    return {
+        "status": status.status,
+        "worker_id": status.worker_id,
+        "last_seen_at": status.last_seen_at,
+    }
 
 
 app = create_app()
