@@ -12,11 +12,15 @@ const usage = {
   final_evaluation: { attempts: 1, wall_seconds: null, input_tokens: null, output_tokens: null, cost_usd: null, reserved_tokens: 0 },
 };
 const experiments: ExperimentListResponse = {
-  page: 1, page_size: 100, total: 3,
+  page: 1, page_size: 100, total: 4,
   data: [
     experiment("exp-hc", "demo-hill-climb", "hill_climb"),
     experiment("exp-ppc", "demo-ppc", "ppc"),
     experiment("exp-ppc-reg", "demo-ppc-regularization", "ppc"),
+    {
+      ...experiment("exp-mismatch", "mismatch-eval", "hill_climb"),
+      score_comparability_key: "sha256:different-key",
+    },
   ],
 };
 
@@ -78,7 +82,23 @@ beforeEach(() => {
     if (url.endsWith("/candidates")) return jsonResponse({ data: generation.candidates });
     if (url.endsWith("/tasks?page_size=500")) return jsonResponse({ data: [], page: 1, page_size: 500, total: 0 });
     if (url.endsWith("/events")) return jsonResponse({ data: [] });
-    if (url.endsWith("/comparisons") && init?.method === "POST") return jsonResponse(comparison());
+    if (url.endsWith("/comparisons") && init?.method === "POST") {
+      const request = JSON.parse(String(init.body ?? "{}")) as { run_ids?: string[] };
+      if (request.run_ids?.includes("exp-mismatch")) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: "INCOMPARABLE_CONTRACT",
+              message: "runs have different frozen Gate scoring contracts",
+              details: { differing_fields: ["evaluation_tasks"] },
+              request_id: "test-request",
+            },
+          }),
+          { status: 409, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return jsonResponse(comparison());
+    }
     return jsonResponse({ error: { code: "NOT_FOUND", message: "missing test route", details: {} } });
   }));
 });
@@ -123,5 +143,15 @@ describe("read-only dashboard pages", () => {
     expect(await screen.findAllByText("Root candidate")).not.toHaveLength(0);
     expect(screen.getByText("Permitted changed paths")).toBeInTheDocument();
     expect(screen.getByText("target/prompts/agent.md")).toBeInTheDocument();
+  });
+
+  it("asks the API why mismatched score contracts are blocked and shows exact fields", async () => {
+    window.history.replaceState(null, "", "/compare");
+    render(<App />);
+    expect(await screen.findByText("3 selected")).toBeInTheDocument();
+    fireEvent.click(await screen.findByLabelText(/exp-mismatch/));
+    expect(await screen.findByRole("alert")).toHaveTextContent("different frozen Gate scoring contracts");
+    fireEvent.click(screen.getByRole("button", { name: "Check why comparison is blocked" }));
+    expect(await screen.findByText("Different evaluation fields: evaluation_tasks")).toBeInTheDocument();
   });
 });

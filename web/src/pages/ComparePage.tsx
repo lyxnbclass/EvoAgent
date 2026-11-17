@@ -49,7 +49,7 @@ export function ComparePage() {
   }
 
   async function runComparison() {
-    if (selected.length < 2 || blockedReason) return;
+    if (selected.length < 2) return;
     setComparing(true);
     setCompareError(null);
     setComparisonView(null);
@@ -87,7 +87,7 @@ export function ComparePage() {
           </label>)}</div>
           {blockedReason && <div className="notice notice-error" role="alert"><strong>Comparison blocked</strong><p>{blockedReason}</p></div>}
           <div className="compare-controls"><label className="check-control"><input type="checkbox" checked={requireEqualBudget} onChange={(event) => { setRequireEqualBudget(event.target.checked); setComparisonView(null); setCompareError(null); }} /> Require identical search budget and Train exposure</label>
-            <button className="button button-primary" type="button" disabled={selected.length < 2 || Boolean(blockedReason) || comparing} onClick={() => void runComparison()}>{comparing ? "Comparing…" : "Compare selected runs"}</button></div>
+            <button className="button button-primary" type="button" disabled={selected.length < 2 || comparing} onClick={() => void runComparison()}>{comparing ? "Checking…" : blockedReason ? "Check why comparison is blocked" : "Compare selected runs"}</button></div>
         </section>
       </LoadState>
       {compareError && <LoadState loading={comparing} error={compareError} retry={retry}>{null}</LoadState>}
