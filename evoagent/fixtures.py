@@ -44,14 +44,31 @@ def demo_dataset() -> DatasetFixture:
     )
 
 
-def demo_config_data(strategy_id: str = StrategyId.HILL_CLIMB.value) -> dict[str, Any]:
-    strategy_options: dict[str, int]
+def demo_config_data(
+    strategy_id: str = StrategyId.HILL_CLIMB.value,
+    *,
+    regularization_enabled: bool = False,
+) -> dict[str, Any]:
+    strategy_options: dict[str, Any]
     if strategy_id == StrategyId.PPC.value:
-        strategy_options = {"probe_count": 2}
+        strategy_options = {
+            "probe_count": 2,
+            "regularization": {
+                "enabled": regularization_enabled,
+                "max_changed_files": 10,
+                "max_changed_lines": 500,
+            },
+        }
     else:
         strategy_options = {"max_candidate_variants": 1}
     return {
-        "name": "demo-hill-climb" if strategy_id == "hill_climb" else "demo-ppc",
+        "name": (
+            "demo-hill-climb"
+            if strategy_id == StrategyId.HILL_CLIMB.value
+            else "demo-ppc-regularization"
+            if regularization_enabled
+            else "demo-ppc"
+        ),
         "strategy_id": strategy_id,
         "strategy_options": strategy_options,
         "target_id": TargetId.APPROVED_CODING_AGENT.value,
@@ -90,7 +107,9 @@ def demo_config_data(strategy_id: str = StrategyId.HILL_CLIMB.value) -> dict[str
             "max_generations": 2,
             "max_attempts": 10,
             "max_wall_seconds": 300,
-            "max_tokens": 20_000,
+            "max_tokens": 50_000,
+            "unknown_token_policy": "reserve",
+            "unknown_token_reserve": 1_024,
         },
         "run_seed": 42,
         "proposer_profile_id": "deterministic-proposer-v1",
@@ -99,6 +118,10 @@ def demo_config_data(strategy_id: str = StrategyId.HILL_CLIMB.value) -> dict[str
 
 def demo_experiment(
     strategy_id: StrategyId = StrategyId.HILL_CLIMB,
+    *,
+    regularization_enabled: bool = False,
 ) -> ExperimentDefinition:
-    return ExperimentDefinition.model_validate(demo_config_data(strategy_id.value))
+    return ExperimentDefinition.model_validate(
+        demo_config_data(strategy_id.value, regularization_enabled=regularization_enabled)
+    )
 

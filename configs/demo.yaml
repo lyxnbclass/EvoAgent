@@ -48,7 +48,9 @@ budgets:
   max_generations: 2
   max_attempts: 10
   max_wall_seconds: 300
-  max_tokens: 20000
+  max_tokens: 50000
+  unknown_token_policy: reserve
+  unknown_token_reserve: 1024
 run_seed: 42
 proposer_profile_id: deterministic-proposer-v1
 

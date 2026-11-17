@@ -24,6 +24,15 @@ class DeterministicFixtureEvaluator:
             raise ValueError("fail_first_attempts must be non-negative")
         self._failures_remaining = fail_first_attempts
 
+    def token_usage_upper_bound(
+        self,
+        tasks: tuple[TaskFixture, ...],
+        role: EvaluationRole,
+    ) -> int | None:
+        """Return a bound for budget-accounted tokens, or None when usage is unknown."""
+        del tasks, role
+        return None
+
     def evaluate(
         self,
         candidate: CandidateVersion,

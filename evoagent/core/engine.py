@@ -6,10 +6,15 @@ import hashlib
 import os
 import tempfile
 from pathlib import Path
-from time import perf_counter
+from time import monotonic
 from typing import Any, cast
 
 from evoagent.analysis import analyze_training_feedback, classify_task_failure
+from evoagent.core.budgets import (
+    budget_stop_reason,
+    remaining_wall_seconds,
+    summarize_usage,
+)
 from evoagent.core.config import (
     build_frozen_evaluation_contract,
     build_run_manifest,
@@ -17,6 +22,7 @@ from evoagent.core.config import (
 from evoagent.core.contracts import (
     CandidateStatus,
     CertifiedEvaluation,
+    EvaluationAttempt,
     EvaluationRole,
     ExperimentDefinition,
     PPCOptions,
@@ -25,6 +31,7 @@ from evoagent.core.contracts import (
     TaskResult,
     TraceEvent,
     TraceProvenance,
+    UnknownTokenPolicy,
 )
 from evoagent.core.engine_contracts import (
     EVOLUTION_TRANSITIONS,
@@ -45,7 +52,13 @@ from evoagent.core.hashing import (
     run_manifest_hash,
     score_comparability_key,
 )
-from evoagent.core.mutation import default_candidate_file_path, validate_candidate_changes
+from evoagent.core.mutation import (
+    CandidateDiffSummary,
+    candidate_diff_summary,
+    default_candidate_file_path,
+    validate_candidate_changes,
+)
+from evoagent.evaluation.execution import EvaluationDeadlineExceeded, EvaluatorProcessRunner
 from evoagent.evaluation.fake import (
     DeterministicFixtureEvaluator,
     EvaluationExecutionError,
@@ -73,7 +86,7 @@ class UnsupportedStrategyError(EvolutionEngineError):
 
 
 class AttemptBudgetExceeded(EvolutionEngineError):
-    """The configured total evaluation-attempt budget has been consumed."""
+    """A configured evaluation resource budget has been consumed or is unknown."""
 
 
 class SimulatedInterruption(EvolutionEngineError):
@@ -125,6 +138,7 @@ class EvolutionEngine:
         self.store = store
         self.strategy = strategy
         self.evaluator = evaluator or DeterministicFixtureEvaluator()
+        self._evaluation_runner: EvaluatorProcessRunner | None = None
         self._temporary_candidate_root: tempfile.TemporaryDirectory[str] | None = None
         if candidate_repository_root is not None:
             candidate_root = Path(candidate_repository_root)
@@ -175,6 +189,8 @@ class EvolutionEngine:
                     type(exc).__name__,
                 )
             raise
+        finally:
+            self._close_evaluation_runner()
 
     def _prepare_run(self, experiment_id: str) -> ExperimentCheckpoint:
         checkpoint = self.store.get_experiment(experiment_id)
@@ -325,11 +341,13 @@ class EvolutionEngine:
         candidates = self.store.list_candidates(experiment_id)
         attempts = self.store.list_attempts(experiment_id)
         certifications = self.store.list_certifications(experiment_id)
+        usage = summarize_usage(attempts, checkpoint.config)
         return {
             "experiment": checkpoint,
             "candidates": candidates,
             "attempts": attempts,
             "certifications": certifications,
+            "usage": usage,
         }
 
     def _baseline(self, checkpoint: ExperimentCheckpoint) -> int:
@@ -531,36 +549,16 @@ class EvolutionEngine:
             raise EvolutionEngineError("PPC train probe has no configured train tasks")
         evaluation_key = self._evaluation_key(checkpoint, candidate, EvaluationRole.TRAIN)
         attempt = self.store.latest_completed_attempt(checkpoint.experiment_id, evaluation_key)
+        if attempt is not None:
+            self._ensure_completed_attempt_within_budget(checkpoint)
         elapsed_ms: int | None = None
         while attempt is None:
-            self._ensure_attempt_budget(checkpoint)
-            pending = self.store.create_attempt(
-                checkpoint.experiment_id,
-                candidate.candidate_id,
-                evaluation_key,
-                EvaluationRole.TRAIN,
+            attempt = self._execute_attempt(checkpoint, candidate, tasks, EvaluationRole.TRAIN)
+            elapsed_ms = (
+                max(0, int(attempt.wall_seconds * 1000))
+                if attempt.wall_seconds is not None
+                else None
             )
-            started = perf_counter()
-            try:
-                results = self.evaluator.evaluate(candidate, tasks, EvaluationRole.TRAIN)
-                self._validate_task_results(tasks, results, EvaluationRole.TRAIN)
-            except EvaluationExecutionError:
-                self.store.fail_attempt(
-                    pending.attempt_id,
-                    "retryable deterministic train probe failure",
-                )
-                if self.store.count_attempts(checkpoint.experiment_id) >= (
-                    checkpoint.config.budgets.max_attempts
-                ):
-                    raise AttemptBudgetExceeded(
-                        "train probe failed and max_attempts leaves no retry slot"
-                    ) from None
-                continue
-            except Exception:
-                self.store.fail_attempt(pending.attempt_id, "invalid or failed train probe result")
-                raise
-            elapsed_ms = max(0, int((perf_counter() - started) * 1000))
-            attempt = self.store.complete_attempt(pending.attempt_id, results)
 
         classifications = tuple(classify_task_failure(result) for result in attempt.task_results)
         run_suffix = checkpoint.experiment_id.removeprefix("experiment-")
@@ -678,8 +676,6 @@ class EvolutionEngine:
             status=CandidateStatus.PROPOSED,
         )
         self.store.add_candidate(checkpoint.experiment_id, composed)
-        self._validate_candidate(parent, composed, checkpoint.config.mutable_paths)
-        self._ensure_candidate_snapshot(checkpoint, composed)
 
         winner = max(evidence, key=lambda item: (item.score, -item.probe_index))
         all_probe_refs = tuple(
@@ -776,6 +772,14 @@ class EvolutionEngine:
             raise StoreIntegrityError("cannot validate candidates without an active frontier")
         parent = self.store.get_candidate(checkpoint.frontier_candidate_id).version
         allowed = checkpoint.config.mutable_paths
+        options = checkpoint.config.strategy_options
+        regularization = (
+            options.regularization
+            if isinstance(options, PPCOptions) and options.regularization.enabled
+            else None
+        )
+        current_ids = set(checkpoint.current_candidate_ids)
+        seen_fingerprints = self._previous_candidate_fingerprints(checkpoint, current_ids)
         for record in self._current_candidate_records(checkpoint):
             candidate = record.version
             if candidate.status is CandidateStatus.INVALID:
@@ -783,9 +787,80 @@ class EvolutionEngine:
             try:
                 self._validate_candidate(parent, candidate, allowed)
             except ValueError as exc:
-                self.store.mark_candidate_invalid(candidate.candidate_id, str(exc))
+                self.store.mark_candidate_invalid(
+                    candidate.candidate_id,
+                    f"candidate safety validation failed: {exc}",
+                )
                 continue
             self._ensure_candidate_snapshot(checkpoint, candidate)
+            if regularization is None:
+                continue
+            diff = candidate_diff_summary(
+                {file.path: file.contents for file in parent.files},
+                {file.path: file.contents for file in candidate.files},
+            )
+            reason = self._regularization_rejection_reason(
+                diff,
+                regularization.max_changed_files,
+                regularization.max_changed_lines,
+                seen_fingerprints,
+            )
+            if reason is not None:
+                self.store.mark_candidate_invalid(candidate.candidate_id, reason)
+            else:
+                seen_fingerprints[diff.fingerprint] = candidate.candidate_id
+
+    def _previous_candidate_fingerprints(
+        self,
+        checkpoint: ExperimentCheckpoint,
+        current_ids: set[str],
+    ) -> dict[str, str]:
+        fingerprints: dict[str, str] = {}
+        for record in self.store.list_candidates(checkpoint.experiment_id):
+            candidate = record.version
+            if (
+                candidate.generation == 0
+                or candidate.status is CandidateStatus.PROBED
+                or candidate.candidate_id in current_ids
+                or candidate.parent_candidate_id is None
+            ):
+                continue
+            parent = self.store.get_candidate(candidate.parent_candidate_id).version
+            try:
+                diff = candidate_diff_summary(
+                    {file.path: file.contents for file in parent.files},
+                    {file.path: file.contents for file in candidate.files},
+                )
+            except ValueError:
+                continue
+            if diff.changed_paths:
+                fingerprints.setdefault(diff.fingerprint, candidate.candidate_id)
+        return fingerprints
+
+    @staticmethod
+    def _regularization_rejection_reason(
+        diff: CandidateDiffSummary,
+        max_changed_files: int,
+        max_changed_lines: int,
+        seen_fingerprints: dict[str, str],
+    ) -> str | None:
+        if len(diff.changed_paths) > max_changed_files:
+            return (
+                f"regularization rejected candidate: max_changed_files exceeded "
+                f"({len(diff.changed_paths)} > {max_changed_files})"
+            )
+        if diff.changed_lines > max_changed_lines:
+            return (
+                f"regularization rejected candidate: max_changed_lines exceeded "
+                f"({diff.changed_lines} > {max_changed_lines})"
+            )
+        duplicate_of = seen_fingerprints.get(diff.fingerprint)
+        if duplicate_of is not None:
+            return (
+                "regularization rejected exact duplicate diff "
+                f"({diff.fingerprint}; first candidate {duplicate_of})"
+            )
+        return None
 
     @staticmethod
     def _validate_candidate(
@@ -1016,33 +1091,10 @@ class EvolutionEngine:
             return existing, False
 
         attempt = self.store.latest_completed_attempt(checkpoint.experiment_id, evaluation_key)
+        if attempt is not None:
+            self._ensure_completed_attempt_within_budget(checkpoint)
         while attempt is None:
-            self._ensure_attempt_budget(checkpoint)
-            pending = self.store.create_attempt(
-                checkpoint.experiment_id,
-                candidate.candidate_id,
-                evaluation_key,
-                role,
-            )
-            try:
-                results = self.evaluator.evaluate(candidate, tasks, role)
-                self._validate_task_results(tasks, results, role)
-            except EvaluationExecutionError:
-                self.store.fail_attempt(
-                    pending.attempt_id,
-                    "retryable deterministic evaluator failure",
-                )
-                if self.store.count_attempts(checkpoint.experiment_id) >= (
-                    checkpoint.config.budgets.max_attempts
-                ):
-                    raise AttemptBudgetExceeded(
-                        "evaluation failed and max_attempts leaves no retry slot"
-                    ) from None
-                continue
-            except Exception:
-                self.store.fail_attempt(pending.attempt_id, "invalid or failed evaluator result")
-                raise
-            attempt = self.store.complete_attempt(pending.attempt_id, results)
+            attempt = self._execute_attempt(checkpoint, candidate, tasks, role)
 
         score = score_task_results(attempt.task_results)
         receipt_digest = canonical_sha256(
@@ -1134,13 +1186,122 @@ class EvolutionEngine:
             }
         )
 
-    def _ensure_attempt_budget(self, checkpoint: ExperimentCheckpoint) -> None:
-        if self.store.count_attempts(checkpoint.experiment_id) >= (
-            checkpoint.config.budgets.max_attempts
+    def _ensure_attempt_budget(
+        self,
+        checkpoint: ExperimentCheckpoint,
+        tasks: tuple[TaskFixture, ...],
+        role: EvaluationRole,
+    ) -> float:
+        usage = summarize_usage(
+            self.store.list_attempts(checkpoint.experiment_id),
+            checkpoint.config,
+        )
+        reason = budget_stop_reason(usage, checkpoint.config.budgets, before_attempt=True)
+        if reason is not None:
+            raise AttemptBudgetExceeded(reason)
+        planned_tokens = self.evaluator.token_usage_upper_bound(tasks, role)
+        if planned_tokens is not None and (type(planned_tokens) is not int or planned_tokens < 0):
+            raise AttemptBudgetExceeded("evaluator returned an invalid token usage upper bound")
+        if checkpoint.config.budgets.unknown_token_policy is UnknownTokenPolicy.STOP:
+            if planned_tokens is None:
+                raise AttemptBudgetExceeded(
+                    "token usage upper bound is unavailable; stopped by "
+                    "unknown_token_policy=stop before creating an attempt"
+                )
+            next_attempt_tokens = planned_tokens
+        else:
+            next_attempt_tokens = (
+                planned_tokens
+                if planned_tokens is not None
+                else len(tasks) * 2 * checkpoint.config.budgets.unknown_token_reserve
+            )
+        if usage.tokens_used_for_budget + next_attempt_tokens > (
+            checkpoint.config.budgets.max_tokens
         ):
             raise AttemptBudgetExceeded(
-                "max_attempts exhausted; every failed attempt and retry consumes one slot"
+                "max_tokens cannot cover the next evaluation usage upper bound or reserve"
             )
+        return remaining_wall_seconds(usage, checkpoint.config.budgets)
+
+    def _execute_attempt(
+        self,
+        checkpoint: ExperimentCheckpoint,
+        candidate: CandidateVersion,
+        tasks: tuple[TaskFixture, ...],
+        role: EvaluationRole,
+    ) -> EvaluationAttempt:
+        while True:
+            self._ensure_attempt_budget(checkpoint, tasks, role)
+            if self._evaluation_runner is None:
+                self._evaluation_runner = EvaluatorProcessRunner(self.evaluator)
+            remaining = self._ensure_attempt_budget(checkpoint, tasks, role)
+            deadline = monotonic() + remaining
+            evaluation_key = self._evaluation_key(checkpoint, candidate, role)
+            pending = self.store.create_attempt(
+                checkpoint.experiment_id,
+                candidate.candidate_id,
+                evaluation_key,
+                role,
+            )
+            try:
+                if self._evaluation_runner is None:
+                    raise StoreIntegrityError("evaluation worker was not initialized")
+                results = self._evaluation_runner.evaluate(candidate, tasks, role, deadline)
+                self.evaluator = self._evaluation_runner.evaluator
+                self._validate_task_results(tasks, results, role)
+            except EvaluationDeadlineExceeded as exc:
+                self.store.fail_attempt(pending.attempt_id, "wall-time deadline exceeded")
+                raise AttemptBudgetExceeded(
+                    "max_wall_seconds exhausted; evaluator worker was terminated and reaped"
+                ) from exc
+            except EvaluationExecutionError:
+                if self._evaluation_runner is not None:
+                    self.evaluator = self._evaluation_runner.evaluator
+                self.store.fail_attempt(
+                    pending.attempt_id,
+                    "retryable deterministic evaluator failure",
+                )
+                if self.store.count_attempts(checkpoint.experiment_id) >= (
+                    checkpoint.config.budgets.max_attempts
+                ):
+                    raise AttemptBudgetExceeded(
+                        "evaluation failed and max_attempts leaves no retry slot"
+                    ) from None
+                continue
+            except Exception:
+                if self._evaluation_runner is not None:
+                    self.evaluator = self._evaluation_runner.evaluator
+                self.store.fail_attempt(pending.attempt_id, "invalid or failed evaluator result")
+                raise
+            return self._complete_attempt(checkpoint, pending.attempt_id, results)
+
+    def _close_evaluation_runner(self) -> None:
+        if self._evaluation_runner is not None:
+            self.evaluator = self._evaluation_runner.evaluator
+            self._evaluation_runner.close()
+            self._evaluation_runner = None
+
+    def _ensure_completed_attempt_within_budget(
+        self,
+        checkpoint: ExperimentCheckpoint,
+    ) -> None:
+        usage = summarize_usage(
+            self.store.list_attempts(checkpoint.experiment_id),
+            checkpoint.config,
+        )
+        reason = budget_stop_reason(usage, checkpoint.config.budgets, before_attempt=False)
+        if reason is not None:
+            raise AttemptBudgetExceeded(reason)
+
+    def _complete_attempt(
+        self,
+        checkpoint: ExperimentCheckpoint,
+        attempt_id: str,
+        results: tuple[TaskResult, ...],
+    ) -> EvaluationAttempt:
+        attempt = self.store.complete_attempt(attempt_id, results)
+        self._ensure_completed_attempt_within_budget(checkpoint)
+        return attempt
 
     @staticmethod
     def _sum_tokens_if_measured(values: tuple[int | None, ...]) -> int | None:
