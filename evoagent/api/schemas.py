@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from evoagent.core.contracts import Identifier
+
 
 class APIModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -179,6 +181,8 @@ class TimelineEvent(APIModel):
     observed_fact: str | None
     failure_category: str | None
     elapsed_ms: int | None
+    evidence_refs: tuple[str, ...] = ()
+    lesson_ids: tuple[str, ...] = ()
 
 
 class EventListResponse(APIModel):
@@ -205,7 +209,7 @@ class RunSummaryResponse(APIModel):
 
 
 class ComparisonRequest(APIModel):
-    run_ids: tuple[str, ...] = Field(min_length=2, max_length=20)
+    run_ids: tuple[Identifier, ...] = Field(min_length=2, max_length=20)
     require_equal_budget: bool = False
 
 

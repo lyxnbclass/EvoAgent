@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import csv
 import sqlite3
 import unittest
 from contextlib import closing
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from fastapi.testclient import TestClient
 
 from evoagent.api.app import create_app
+from evoagent.api.exports import render_task_csv
+from evoagent.core.config import hash_inputs
 from evoagent.core.contracts import StrategyId
 from evoagent.core.engine import EvolutionEngine
 from evoagent.core.hashing import canonical_sha256
@@ -33,6 +37,31 @@ class ReadOnlyDashboardAPITests(unittest.TestCase):
                 )
                 experiment_id = EvolutionEngine(store).create_experiment(config)
                 EvolutionEngine(store).run(experiment_id)
+
+            base = demo_experiment(StrategyId.HILL_CLIMB)
+            budget_variant = base.model_copy(
+                update={
+                    "name": "demo-hill-climb-budget-variant",
+                    "budgets": base.budgets.model_copy(update={"max_attempts": 11}),
+                }
+            )
+            budget_id = EvolutionEngine(store).create_experiment(budget_variant)
+            EvolutionEngine(store).run(budget_id)
+
+            changed_tasks = tuple(
+                task.model_copy(update={"input_digest": canonical_sha256("changed gate input")})
+                if task.task_id == "gate-001"
+                else task
+                for task in base.dataset.tasks
+            )
+            mismatch = base.model_copy(
+                update={
+                    "name": "demo-mismatched-evaluation-contract",
+                    "dataset": base.dataset.model_copy(update={"tasks": changed_tasks}),
+                }
+            )
+            manifest_hash, comparability_key = hash_inputs(mismatch)
+            store.create_experiment(mismatch, manifest_hash, comparability_key)
         cls.client = TestClient(create_app(cls.database))
 
     @classmethod
@@ -44,18 +73,31 @@ class ReadOnlyDashboardAPITests(unittest.TestCase):
         response = self.client.get("/api/v1/experiments?page=1&page_size=2")
         self.assertEqual(response.status_code, 200)
         payload = response.json()
-        self.assertEqual(payload["total"], 3)
+        self.assertEqual(payload["total"], 5)
         self.assertEqual(len(payload["data"]), 2)
-        self.assertEqual(payload["data"][0]["mode"], "DEMO")
-        self.assertEqual(payload["data"][0]["latest_gate_score"]["task_count"], 2)
-        self.assertEqual(payload["data"][0]["latest_gate_score"]["measurement_status"], "measured")
+        all_items = self.client.get("/api/v1/experiments?page_size=10").json()["data"]
+        completed = [item for item in all_items if item["status"] == "completed"]
+        self.assertEqual(completed[0]["mode"], "DEMO")
+        self.assertEqual(completed[0]["latest_gate_score"]["task_count"], 2)
         self.assertEqual(
-            payload["data"][0]["score_comparability_key"],
-            payload["data"][1]["score_comparability_key"],
+            completed[0]["latest_gate_score"]["measurement_status"],
+            "measured",
+        )
+        self.assertEqual(
+            next(item for item in completed if item["name"] == "demo-hill-climb")[
+                "score_comparability_key"
+            ],
+            next(item for item in completed if item["name"] == "demo-ppc")[
+                "score_comparability_key"
+            ],
         )
         self.assertNotEqual(
-            payload["data"][0]["run_manifest_hash"],
-            payload["data"][1]["run_manifest_hash"],
+            next(item for item in completed if item["name"] == "demo-hill-climb")[
+                "run_manifest_hash"
+            ],
+            next(item for item in completed if item["name"] == "demo-ppc")[
+                "run_manifest_hash"
+            ],
         )
 
         filtered = self.client.get("/api/v1/experiments?strategy=ppc&search=regularization")
@@ -64,7 +106,8 @@ class ReadOnlyDashboardAPITests(unittest.TestCase):
         self.assertEqual(filtered.json()["data"][0]["strategy"], "ppc")
 
     def test_detail_uses_null_for_unknown_usage_and_keeps_reserve_separate(self) -> None:
-        item = self.client.get("/api/v1/experiments?page_size=10").json()["data"][0]
+        items = self.client.get("/api/v1/experiments?page_size=10").json()["data"]
+        item = next(row for row in items if row["status"] == "completed")
         response = self.client.get(f"/api/v1/experiments/{item['experiment_id']}")
         self.assertEqual(response.status_code, 200)
         detail = response.json()
@@ -111,6 +154,12 @@ class ReadOnlyDashboardAPITests(unittest.TestCase):
         self.assertTrue(all(event["role"] == "train" for event in traces))
         self.assertNotIn("sealed", timeline.text.lower())
 
+        sealed = self.client.get(
+            f"/api/v1/runs/{ppc['experiment_id']}/tasks?role=sealed"
+        )
+        self.assertEqual(sealed.status_code, 403)
+        self.assertEqual(sealed.json()["error"]["code"], "SEALED_DATA_UNAVAILABLE")
+
     def test_unknown_experiment_has_stable_error_envelope(self) -> None:
         response = self.client.get("/api/v1/experiments/experiment-does-not-exist")
         self.assertEqual(response.status_code, 404)
@@ -142,6 +191,102 @@ class ReadOnlyDashboardAPITests(unittest.TestCase):
         self.assertEqual(response.json()["error"], "job failed; consult local worker logs")
         self.assertNotIn("secret-value", response.text)
 
+    def test_comparison_separates_gate_comparability_from_search_budget(self) -> None:
+        items = self.client.get("/api/v1/experiments?page_size=10").json()["data"]
+        hill = next(row for row in items if row["name"] == "demo-hill-climb")
+        ppc = next(row for row in items if row["name"] == "demo-ppc")
+        before = _row_counts(self.database)
+        equal_budget = self.client.post(
+            "/api/v1/comparisons",
+            json={"run_ids": [hill["experiment_id"], ppc["experiment_id"]]},
+        )
+        self.assertEqual(before, _row_counts(self.database))
+        self.assertEqual(equal_budget.status_code, 200)
+        report = equal_budget.json()
+        self.assertTrue(report["gate_scores_comparable"])
+        self.assertTrue(report["search_budgets_identical"])
+        self.assertTrue(report["equal_budget_comparison"])
+        self.assertNotEqual(
+            report["runs"][0]["run_manifest_hash"],
+            report["runs"][1]["run_manifest_hash"],
+        )
+        self.assertIsNone(report["runs"][0]["usage"]["cost_usd"])
+        self.assertGreater(report["runs"][0]["usage"]["reserved_tokens"], 0)
+
+        variant = next(
+            row for row in items if row["name"] == "demo-hill-climb-budget-variant"
+        )
+        descriptive = self.client.post(
+            "/api/v1/comparisons",
+            json={"run_ids": [hill["experiment_id"], variant["experiment_id"]]},
+        )
+        self.assertEqual(descriptive.status_code, 200)
+        self.assertTrue(descriptive.json()["gate_scores_comparable"])
+        self.assertFalse(descriptive.json()["search_budgets_identical"])
+        self.assertFalse(descriptive.json()["equal_budget_comparison"])
+
+        rejected = self.client.post(
+            "/api/v1/comparisons",
+            json={
+                "run_ids": [hill["experiment_id"], variant["experiment_id"]],
+                "require_equal_budget": True,
+            },
+        )
+        self.assertEqual(rejected.status_code, 409)
+        self.assertEqual(rejected.json()["error"]["code"], "UNEQUAL_SEARCH_BUDGET")
+
+    def test_comparison_rejects_changed_gate_contract_with_field_details(self) -> None:
+        items = self.client.get("/api/v1/experiments?page_size=10").json()["data"]
+        hill = next(row for row in items if row["name"] == "demo-hill-climb")
+        mismatch = next(
+            row
+            for row in items
+            if row["name"] == "demo-mismatched-evaluation-contract"
+        )
+        response = self.client.post(
+            "/api/v1/comparisons",
+            json={"run_ids": [hill["experiment_id"], mismatch["experiment_id"]]},
+        )
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["error"]["code"], "INCOMPARABLE_CONTRACT")
+        self.assertIn(
+            "evaluation_tasks",
+            response.json()["error"]["details"]["differing_fields"],
+        )
+
+    def test_json_and_csv_exports_match_read_models_and_escape_formulas(self) -> None:
+        items = self.client.get("/api/v1/experiments?page_size=10").json()["data"]
+        item = next(row for row in items if row["name"] == "demo-ppc")
+        experiment_id = item["experiment_id"]
+        json_export = self.client.get(f"/api/v1/runs/{experiment_id}/export?format=json")
+        task_response = self.client.get(
+            f"/api/v1/runs/{experiment_id}/tasks?page_size=500"
+        )
+        self.assertEqual(json_export.status_code, 200)
+        self.assertEqual(json_export.headers["content-type"], "application/json")
+        self.assertEqual(json_export.json()["tasks"], task_response.json()["data"])
+        self.assertEqual(json_export.json()["run"]["usage"]["input_tokens"], None)
+
+        csv_export = self.client.get(f"/api/v1/runs/{experiment_id}/export?format=csv")
+        self.assertEqual(csv_export.status_code, 200)
+        self.assertIn("text/csv", csv_export.headers["content-type"])
+        rows = list(csv.DictReader(StringIO(csv_export.text)))
+        self.assertEqual(len(rows), len(task_response.json()["data"]))
+        self.assertEqual(rows[0]["experiment_id"], experiment_id)
+        self.assertEqual(rows[0]["input_tokens"], "")
+
+        formula_csv = render_task_csv(
+            ({"task_id": "=1+1", "outcome": "pass"},),
+            experiment_id="experiment-safe",
+            experiment_name=" =HYPERLINK(\"https://example.invalid\")",
+            mode="DEMO",
+            run_manifest_hash="sha256:" + "a" * 64,
+            score_comparability_key="sha256:" + "b" * 64,
+        )
+        escaped = next(csv.DictReader(StringIO(formula_csv)))
+        self.assertEqual(escaped["task_id"], "'=1+1")
+        self.assertTrue(escaped["experiment_name"].startswith("'"))
+
     def test_get_endpoints_do_not_mutate_persisted_experiment_records(self) -> None:
         before = _row_counts(self.database)
         response = self.client.get("/api/v1/experiments?page_size=100")
@@ -168,6 +313,8 @@ def _row_counts(database: Path) -> dict[str, int]:
                 "certified_evaluations",
                 "state_events",
                 "trace_events",
+                "jobs",
+                "worker_instances",
             )
         }
 

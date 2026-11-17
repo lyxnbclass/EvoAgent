@@ -6,7 +6,7 @@ import os
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, Query, Request
 from fastapi import Path as PathParam
@@ -16,9 +16,12 @@ from fastapi.responses import JSONResponse
 from starlette.middleware.base import RequestResponseEndpoint
 from starlette.responses import Response
 
+from evoagent.api.exports import render_task_csv
 from evoagent.api.read_service import DashboardError, DashboardReadService
 from evoagent.api.schemas import (
     CandidateListResponse,
+    ComparisonRequest,
+    ComparisonResponse,
     ErrorDetail,
     ErrorEnvelope,
     EventListResponse,
@@ -206,6 +209,40 @@ def create_app(database: str | Path | None = None) -> FastAPI:
         store: SQLiteStore = Depends(store_dependency),  # noqa: B008
     ) -> JobView:
         return DashboardReadService(store).job(job_id)
+
+    @app.post(f"{API_PREFIX}/comparisons", response_model=ComparisonResponse)
+    def compare_runs(
+        comparison: ComparisonRequest,
+        store: SQLiteStore = Depends(store_dependency),  # noqa: B008
+    ) -> ComparisonResponse:
+        return DashboardReadService(store).compare(comparison)
+
+    @app.get(f"{API_PREFIX}/runs/{{run_id}}/export")
+    def export_run(
+        run_id: Annotated[str, PathParam(min_length=1, max_length=96, pattern=_ID_PATTERN)],
+        store: SQLiteStore = Depends(store_dependency),  # noqa: B008
+        format: Annotated[Literal["json", "csv"], Query()] = "json",
+    ) -> Response:
+        service = DashboardReadService(store)
+        if format == "json":
+            return JSONResponse(
+                content=service.export_document(run_id),
+                headers={"Content-Disposition": f'attachment; filename="{run_id}.json"'},
+            )
+        detail = service.experiment_detail(run_id)
+        csv_text = render_task_csv(
+            service.csv_rows(run_id),
+            experiment_id=run_id,
+            experiment_name=detail.name,
+            mode=detail.mode,
+            run_manifest_hash=detail.run_manifest_hash,
+            score_comparability_key=detail.score_comparability_key,
+        )
+        return Response(
+            content=csv_text,
+            media_type="text/csv",
+            headers={"Content-Disposition": f'attachment; filename="{run_id}.csv"'},
+        )
 
     return app
 

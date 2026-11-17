@@ -288,6 +288,8 @@ class DashboardReadService:
                 observed_fact=None,
                 failure_category=None,
                 elapsed_ms=None,
+                evidence_refs=(),
+                lesson_ids=(),
             )
             for event in self.store.list_events(experiment_id)
         )
@@ -308,6 +310,8 @@ class DashboardReadService:
                     event.failure_category.value if event.failure_category else None
                 ),
                 elapsed_ms=event.elapsed_ms,
+                evidence_refs=event.evidence_refs,
+                lesson_ids=event.lesson_ids,
             )
             for event in self.store.list_trace_events(experiment_id)
             if event.role is EvaluationRole.TRAIN and event.candidate_id is not None
@@ -334,18 +338,6 @@ class DashboardReadService:
                 "DEMO and REAL runs cannot be compared together",
                 details={"modes": sorted(modes)},
             )
-        unfinished = tuple(
-            item.experiment_id
-            for item in checkpoints
-            if item.state is not EvolutionState.COMPLETED
-        )
-        if unfinished:
-            raise DashboardError(
-                "INVALID_COMPARISON_STATE",
-                "comparison requires completed runs",
-                details={"unfinished_run_ids": unfinished},
-            )
-
         contracts = tuple(
             build_frozen_evaluation_contract(item.config) for item in checkpoints
         )
@@ -361,6 +353,18 @@ class DashboardReadService:
                 "INCOMPARABLE_CONTRACT",
                 "runs have different frozen Gate scoring contracts",
                 details={"differing_fields": differing},
+            )
+
+        unfinished = tuple(
+            item.experiment_id
+            for item in checkpoints
+            if item.state is not EvolutionState.COMPLETED
+        )
+        if unfinished:
+            raise DashboardError(
+                "INVALID_COMPARISON_STATE",
+                "comparison requires completed runs",
+                details={"unfinished_run_ids": unfinished},
             )
 
         fingerprints = tuple(self._search_budget_fingerprint(item.config) for item in checkpoints)
