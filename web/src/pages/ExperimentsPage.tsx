@@ -31,7 +31,7 @@ export function ExperimentsPage() {
     <section className="page-stack">
       <div className="page-heading">
         <div><div className="eyebrow">{t("Evaluation records")}</div><h1>{t("Experiments")}</h1><p>{t("Persisted runs from the local EvoAgent engine.")}</p></div>
-        <span className="mode-pill">{t("Read only · M5a")}</span>
+        <Link className="button button-primary" to="/experiments/new">{t("New experiment")}</Link>
       </div>
       <div className="filter-panel" aria-label={t("Experiment filters")}>
         <label className="search-field">{t("Search by name or ID")}<input aria-label={t("Search experiments…")} value={search} onChange={(event) => setSearch(event.target.value)} placeholder={t("Search experiments…")} /></label>
@@ -39,7 +39,7 @@ export function ExperimentsPage() {
         <label>{t("Strategy")}<select value={strategy} onChange={(event) => setStrategy(event.target.value)}><option value="all">{t("All strategies")}</option>{options.strategies.map((value) => <option key={value} value={value}>{t(strategyLabel(value))}</option>)}</select></label>
         <label>{t("Dataset")}<select value={dataset} onChange={(event) => setDataset(event.target.value)}><option value="all">{t("All datasets")}</option>{options.datasets.map((value) => <option key={value} value={value}>{value}</option>)}</select></label>
       </div>
-      <LoadState loading={resource.loading} error={resource.error} retry={resource.retry} empty={Boolean(resource.data && experiments.length === 0)} emptyTitle={t("No persisted experiments yet")} emptyMessage={t("Run the deterministic DEMO command, then refresh this page.")}>
+      <LoadState loading={resource.loading} error={resource.error} retry={resource.retry} empty={Boolean(resource.data && experiments.length === 0)} emptyTitle={t("No persisted experiments yet")} emptyMessage={t("Create a DEMO experiment to begin.")}>
         {filtered.length === 0 ? (
           <div className="state-card state-empty"><strong>{t("No experiments match these filters")}</strong><p>{t("Clear a filter or use a different search term.")}</p></div>
         ) : (

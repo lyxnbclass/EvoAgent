@@ -1,9 +1,10 @@
-import type { ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { Link, useParams } from "react-router-dom";
 import type { CandidateListResponse, EventsResponse, ExperimentDetail, GenerationsResponse, TaskOutcomesResponse } from "../api";
 import { exportUrl } from "../api";
 import { LoadState } from "../components/LoadState";
 import { MiniGenerationChart } from "../components/Charts";
+import { RunControls } from "../components/RunControls";
 import { useApiResource } from "../hooks/useApiResource";
 import { compactHash, formatDate, formatNumber, formatPercent, statusLabel, strategyLabel } from "../format";
 import { useI18n } from "../i18n";
@@ -18,17 +19,41 @@ export function ExperimentDetailPage() {
   const tasksResource = useApiResource<TaskOutcomesResponse>(`${base}/tasks?page_size=500`);
   const eventsResource = useApiResource<EventsResponse>(`${base}/events`);
   const detail = detailResource.data;
+  const previousStatus = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!detail) return;
+    const previous = previousStatus.current;
+    previousStatus.current = detail.status;
+    if (
+      previous === null
+      || previous === detail.status
+      || !["completed", "failed", "interrupted", "cancelled"].includes(detail.status)
+    ) return;
+
+    generationsResource.retry();
+    candidatesResource.retry();
+    tasksResource.retry();
+    eventsResource.retry();
+  }, [
+    detail?.status,
+    generationsResource.retry,
+    candidatesResource.retry,
+    tasksResource.retry,
+    eventsResource.retry,
+  ]);
 
   return (
     <section className="page-stack">
       <div className="breadcrumb"><Link to="/experiments">{t("Experiments")}</Link><span>/</span><span>{t("Run detail")}</span></div>
-      <LoadState loading={detailResource.loading} error={detailResource.error} retry={detailResource.retry}>
+      <LoadState loading={detailResource.loading && detail === null} error={detailResource.error} retry={detailResource.retry}>
         {detail ? <>
           <div className="page-heading detail-heading">
             <div><div className="eyebrow">{detail.experiment_id}</div><h1>{detail.name}</h1><div className="heading-meta"><span>{t(detail.name.includes("regularization") ? "PPC + regularization" : strategyLabel(detail.strategy))}</span><span className={`mode-tag mode-${detail.mode.toLowerCase()}`}>{detail.mode}</span><span className={`status-tag status-${detail.status}`}>{t(statusLabel(detail.status))}</span></div></div>
             <div className="export-actions"><a className="button button-secondary" href={exportUrl(detail.experiment_id, "json")}>{t("Export JSON")}</a><a className="button button-secondary" href={exportUrl(detail.experiment_id, "csv")}>{t("Export CSV")}</a></div>
           </div>
           {detail.mode === "DEMO" && <div className="demo-banner"><strong>{t("DEMO data")}</strong><span>{t("Deterministic fixture behavior; this is not a real performance claim.")}</span></div>}
+          <RunControls detail={detail} refreshExperiment={detailResource.retry} />
           {detail.last_error && <div className="state-card state-error"><strong>{t("Last recorded error")}</strong><p>{detail.last_error}</p></div>}
           <div className="hash-grid">
             <HashCard title={t("Run manifest hash")} value={detail.run_manifest_hash} />
