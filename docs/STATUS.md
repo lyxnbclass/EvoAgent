@@ -1,6 +1,6 @@
 # EvoAgent — 验收进度
 
-**当前结论：M4 预算修复与回归复测通过（2026-11-17）。** M0–M4 均已验收。修复后全量 pytest 为 84 passed、1 skipped；唯一跳过项是当前 Windows 权限无法创建真实 symlink 的 M2 测试。HC、PPC、PPC+regularization 对照只使用确定性 DEMO fixture，未运行模型生成代码、用户任务代码或真实模型调用；DEMO 指标不代表真实编码性能提升。
+**当前结论：M0–M5a 已验收（2026-11-17）。** M5a 后端全量回归 99 passed、1 skipped；Ruff、mypy、compileall、前端类型检查、6 项页面测试和生产构建通过。API/SQLite 对照确认 Gate 分数、缺失用量、reserve、预算及 JSON/CSV 导出一致；评分契约不匹配返回 409。用户提供的浏览器截图记录了详情页和谱系页首次加载的 `INVALID_API_RESPONSE`；修复 SQLite 请求连接跨线程关闭后，实际从新页面直接打开复验成功，无需点击 Retry。英文/中文切换和跨页面保留通过页面测试。所有实验记录均为确定性 DEMO fixture，不代表真实编码性能提升。
 
 | 里程碑 | 状态 | 验收证据 |
 |---|---|---|
@@ -9,7 +9,7 @@
 | M2 | 验收通过 | 全量 pytest 58 passed、2 skipped；Ruff、MyPy、compileall、diff 检查通过。固定容器 smoke 退出码 0，隔离报告通过，清理后无容器残留。真实 symlink 创建受 Windows 权限限制，确定性拒绝测试通过；真实 junction 在提升权限测试中通过。 |
 | M3 | 验收通过 | 修复 lesson 必须由匹配的已完成 Train probe attempt 支持，且在读取策略上下文前重验。全量 pytest 64 passed、2 skipped；Ruff、MyPy、compileall、diff 检查通过。独立新库 DEMO：4 个 Train 探针、2 次 Compose、9 个 attempt、5 条唯一认证；两处恢复断点均通过。 |
 | M4 | 验收通过 | 在原 M4 验收上补修 wall-time 截止与 token 启动前预检。全量 pytest 84 passed、1 skipped；Ruff、mypy、compileall、diff 检查通过。复测了 1 秒 / 0.4 秒慢评测取消、max_tokens=1 零 attempt、stop/reserve、部分用量、重试恢复、5/6 attempt 对照及过滤开关对照。 |
-| M5a | 未开始 | — |
+| M5a | 实现及浏览器验收通过 | 只读 API、SQLite 持久任务轮询/idle worker、四个 React 页面、JSON/CSV 导出已完成。99 passed、1 skipped；Ruff、mypy、compileall、前端 typecheck、6 项页面测试和 build 通过。三策略 DEMO 与 SQLite/API/导出一致；不匹配评分契约返回 `409 INCOMPARABLE_CONTRACT`。详情、谱系、比较和语言切换均有页面验收记录。 |
 | M5b | 未开始 | — |
 | M6 | 未开始 | — |
 | M7 | 未开始 | — |
@@ -158,10 +158,89 @@
 
 **M4 结论：** PLAN.md 的 M4 Gate 已复测通过。此轮只处理 M4 预算与报告，不开始 M5 API/Web/Worker，也不执行真实模型或生成代码。确定性 DEMO 只证明状态机、过滤器、预算与持久化记录行为，不构成性能提升结论。
 
+## M5a 实现与验收
+
+- **只读 API：** FastAPI 从现有 Engine/SQLite 领域记录构建实验列表与详情、run、代次、候选、Train/Gate 任务、Train 轨迹、比较及 JSON/CSV 导出。Gate 分数从认证任务结果统一汇总；`run_manifest_hash` 与 evaluation-only `score_comparability_key` 分开。比较单独返回 Gate 可比性和搜索预算相同性，拒绝 DEMO/REAL 混比及评分契约不匹配；CSV 公式前缀安全转义。Sealed 任务详情被拒绝，Train/Gate 与 Sealed 保持隔离。
+- **SQLite worker：** schema v9 保存带幂等键的持久 job、租约、心跳和恢复元数据。独立 `python -m evoagent.worker` 入口在 M5a 仅登记 worker 心跳、轮询和检查过期租约，不 claim 或执行 job；HTTP 只读接口暴露健康和 job 状态。
+- **浏览器仪表盘：** Vite/React/TypeScript 提供 `/experiments`、`/experiments/:id`、`/compare`、`/lineage/:id`。列表、分数图、候选/任务/轨迹、预算与用量、策略对照、任务矩阵和导出链接均读取真实 API；未知 token/cost 显示 `N/A`，预算 reserve 单独显示。M5a 不包含创建/启动/取消/恢复交互。
+- **DEMO SQLite：** `.evoagent/m5a-acceptance.sqlite3` 中 Hill Climb、PPC、PPC+regularization 三条实验均完成且共享 Gate 契约。API 与 SQLite 逐项核对的 Gate 分数均为 `2/2 = 1.000`；input/output tokens 与 cost 为 `null`；reserve 分别为 16,384、24,576、24,576 tokens，三者预算为 2 generations、10 attempts、300 seconds、50,000 tokens、1,024 tokens/unknown field。JSON 导出任务数分别为 8、12、12，CSV 行数与 JSON/API 任务记录一致。比较接口返回 `gate_scores_comparable=true`、`search_budgets_identical=true`，三个 run manifest hash 不同而 score key 相同。
+- **契约拒绝验证：** 在同一 SQLite acceptance 库中创建了一个未运行的不同 Gate task digest 实验。实际 HTTP `POST /api/v1/comparisons` 返回 `409 INCOMPARABLE_CONTRACT`，差异字段为 `evaluation_tasks`；拒绝发生在比较结果生成前。该验证记录仍为未运行 DEMO 定义，不包含额外 evaluator 执行。
+- **本机服务：** API `127.0.0.1:8000` 健康返回 API/DB `ok`、worker `online`；Vite `127.0.0.1:5173/experiments` 返回 HTTP 200，页面入口含 React root。API、worker、Vite 在验收后保持运行供本地检查。
+- **首次加载错误修复：** 浏览器初始截图中，详情页的代次分数区域及谱系页的运行事件区域显示红色 `INVALID_API_RESPONSE`。FastAPI 清理同步请求依赖时，SQLite 连接可能在不同线程关闭；为请求连接设置 `check_same_thread=False`，并补充跨线程关闭回归测试。修复后新开页面直接复验成功，没有使用 Retry 恢复。
+
+### 浏览器逐页验收（2026-11-17）
+
+| 页面 | 操作 | 实际结果 |
+|---|---|---|
+| `/experiments` | 在本机浏览器打开实验列表 | 页面显示 SQLite/API 数据标记和 4 条记录：3 条已完成策略 DEMO 与 1 条用于评分契约拒绝验证的 initialized DEMO；3 条已完成记录 Gate 均为 2/2（100%）。没有红色加载错误。 |
+| `/experiments/experiment-e80866ff32a342dd8deb825895178444` | 从列表打开 `demo-hill-climb` 详情；修复后另开页面直接复验，不点 Retry | 页面和代次图加载，无 `INVALID_API_RESPONSE`。Gate 为 2/2（100%），代次 2/2；tokens 与 cost 显示 N/A，wall time 0.02 s，预算 50,000，reserve 16,384。 |
+| `/lineage/experiment-e80866ff32a342dd8deb825895178444` | 从详情进入候选谱系；修复后直接打开复验 | 页面与时间线加载，无红色错误。显示 3 个候选：根候选 Gate 1/2、第一代 2/2、第二代 0/2 且 Rejected；关系由持久化父候选 ID 表示。 |
+| `/compare` | 选择 Hill Climb、PPC、PPC+regularization 三条已完成 DEMO 并执行对照 | Gate scores comparable 显示 Comparable，search budget 显示 Identical；三条均为 2/2（100%），Gate 矩阵的 gate-001 和 gate-002 均 Pass。tokens/cost 为 N/A；reserve 为 16,384 / 24,576 / 24,576。页面明确标注 DEMO 和单次观察限制。 |
+| 语言切换 | 查看页头语言按钮；页面测试中从 English 切换到中文、跨页面导航，再切回 English | 浏览器复验页以中文显示，按钮提供“切换为英文”；6 项 Vitest 用例中的语言测试验证双向切换、`localStorage` 保存以及跨页面保留。 |
+
+用户提供的修复前截图保留为问题发现依据；最终详情和谱系结果来自修复后的本机浏览器直接加载。比较页中的 JSON/CSV 操作链接可见；文件内容一致性由真实 API 导出检查完成，未将其记作浏览器下载操作。
+
+### 本机复现启动（Windows PowerShell）
+
+以下命令在仓库根目录运行；先选一个新的 SQLite 路径，并在 API 和 worker 命令中保持一致。API、worker、Vite 分别在独立终端启动：
+
+```powershell
+.\.venv\Scripts\python.exe -m evoagent ablation-demo --db .evoagent\m5a.sqlite3
+```
+
+```powershell
+$env:EVOAGENT_DB = ".evoagent\m5a.sqlite3"
+.\.venv\Scripts\python.exe -m uvicorn evoagent.api.app:app --host 127.0.0.1 --port 8000
+```
+
+```powershell
+.\.venv\Scripts\python.exe -m evoagent.worker --db .evoagent\m5a.sqlite3
+```
+
+```powershell
+npm --prefix web run dev
+```
+
+在浏览器打开 `http://127.0.0.1:5173/experiments`。运行过验收数据的原数据库是 `.evoagent/m5a-acceptance.sqlite3`；运行产物位于 Git 忽略的 `.evoagent/` 目录。
+
+### M5a 实际命令与结果
+
+环境：Windows、Python 3.14.6、Node/npm、本地 `.venv`。代码提交：`99971a7`（只读 API）、`e5275c7`（SQLite worker）、`058ab77`（比较/谱系/导出）、`07dc2f0`（只读仪表盘）、`95942d6`（SQLite 跨线程关闭修复）、`d515a77`（中英文切换）。
+
+| 命令/检查 | 结果 |
+|---|---|
+| `.venv\Scripts\python.exe -m pytest -q` | PASS — 99 passed、1 skipped；另有 Starlette/AnyIO 弃用告警。唯一跳过为 `test_windows_junction_in_candidate_storage_fails_closed`：Windows junction 创建返回 `Access is denied`。 |
+| `.venv\Scripts\python.exe -m pytest tests/test_api_read.py -q` | PASS — 10 passed，78.85 秒；Starlette/AnyIO 弃用告警。 |
+| `.venv\Scripts\ruff.exe check evoagent tests` | PASS — All checks passed |
+| `.venv\Scripts\python.exe -m mypy evoagent` | PASS — 32 个源文件无类型问题 |
+| `.venv\Scripts\python.exe -m compileall -q evoagent tests` | PASS — exit code 0 |
+| `npm run typecheck`（`web/`） | PASS — `tsc --noEmit` |
+| `npm test`（`web/`） | PASS — 6 个页面组件测试通过，含语言切换/跨页保留及不匹配契约差异字段展示 |
+| `npm run build`（`web/`） | PASS — Vite 生产构建完成 |
+| `.venv\Scripts\python.exe -m evoagent ablation-demo --db .evoagent\m5a-acceptance.sqlite3` | PASS — 三策略 DEMO 全部完成；共享 score key，run manifest hash 各异；token/cost 为 N/A。 |
+| `.venv\Scripts\python.exe .evoagent\m5a_acceptance.py` | PASS — 本机 HTTP API 与 SQLite 对照评分、用量、reserve、预算及 JSON/CSV；契约不匹配返回 409；worker 在线。 |
+| `GET http://127.0.0.1:8000/api/v1/health`；`GET http://127.0.0.1:5173/experiments` | PASS — API/DB 正常且 worker 在线；Vite 返回 HTTP 200。 |
+| 本机浏览器打开详情页、谱系页和策略对照 | PASS — 修复后直接新开详情和谱系页面，无需 Retry；按上表记录 Gate、N/A 用量和 reserve。 |
+
+### 2026-11-19 补充验收与修复
+
+- **导出文件（用户本机浏览器实测）：** 用户报告从页面点击 JSON、CSV 后均成功下载，并提供下载内容。JSON 中实验 ID 为 `experiment-e80866ff32a342dd8deb825895178444`，聚合 Gate 为 `2/2 = 1.0`，usage 为 5 attempts、16,384 reserved tokens，input/output tokens 与 cost 均为 `null`。CSV 提供 8 条任务记录，与随附 JSON 的 `tasks` 在实验 ID、候选/代次、角色、任务 ID、结果和逐任务 score 上一致；基线 Gate 行为 0.5/0.5，第一代为 1/1，第二代为 0/0。CSV 的 wall/token/cost 空字段对应 JSON/API 的 `null`，没有被写成 0。下载动作来自用户浏览器报告；字段核对依据用户提供的下载内容及既有 API/SQLite 验收记录。
+- **中文错误与跨页语言（本机浏览器复测）：** 用户提供的修复前截图显示侧栏和按钮为中文，但错误正文 `experiment was not found` 未翻译。原因是前端词典只含另一条 API 文案 `The requested experiment was not found.`。为实际 API 错误字符串增加 `未找到该实验。` 映射后，本机页面 `/experiments/not-found-audit` 显示中文错误、`NOT_FOUND` 错误码和“重试”按钮；从中文切换到英文再切回中文后进入 `/compare`，页面仍为中文。`web/src/App.test.tsx` 的 404 组件用例和现有跨页语言组件用例也通过。
+- **策略比较（本机浏览器实测）：** 选中三条已完成 DEMO 后，页面分别展示 Gate 分数可比性“可比”和搜索预算“相同”；三条 Gate 均为 2/2。用量/费用为 N/A，reserve 分别为 PPC+regularization 24,576、PPC 24,576、Hill Climb 16,384。API/SQLite 验收脚本已有对应服务端数据核对；本轮浏览器核对了页面状态与三条记录。
+- **不兼容比较的证据边界：** 当前浏览器数据库中的契约不匹配样本为 initialized 状态，而 `/compare` 只提供已完成记录，因此本轮无法在真实页面选择该样本来展示服务端差异字段。既有实际 HTTP 验收记录为 `409 INCOMPARABLE_CONTRACT`、`differing_fields=["evaluation_tasks"]`；本轮中文组件测试用模拟的服务端响应验证 `evaluation_tasks` 字段及中文错误文案。真实浏览器不兼容比较截图仍待有已完成不兼容样本时补验。
+- **本轮修复及复测：** 仅增加 API 错误文案翻译，并补足对应组件覆盖；没有改 API、SQLite 或策略逻辑。最终 `.\web` 下 `npm test` 通过 7 项，`npm run typecheck` 通过，`npm run build` 通过。新增比较断言首次运行时误把本地预检查提示当作 API 错误正文；按页面实际流程修正断言后，完整测试通过。
+
+### M5a 尚存限制
+
+- Windows junction 测试因当前账户权限返回 `Access is denied` 而跳过；本次没有通过提权重跑该项。
+- 前端执行了 Vitest 页面测试和人工浏览器验收，未配置或运行 Playwright E2E。用户已于 2026-11-19 确认 JSON/CSV 下载；不兼容比较的真实页面展示仍待已完成的不兼容样本补证。
+- M5a worker 只轮询/报告持久队列并保持 idle，不执行任务；新建实验及 start/cancel/resume 流程留给 M5b。
+- DEMO 为确定性 fixture，不是模型或编码任务表现；没有调用真实模型或执行候选代码。
+
 ## Git 与范围边界
 
 M0 初始提交为 `3efe2f814870ad493eef47c165f673e3e237d092`，M1 最终验收基线为 `4339aa72446ce1af2151fd31e9639f4007cea8de`（`fix: finalize M1 recovery and certification integrity`）。M1 运行生成的 SQLite 文件在 Git 忽略的 `.evoagent/` 目录中。
 
 ## 后续里程碑（仅摘要）
 
-M4 已验收。尚未开始 M5a；M2–M4 未运行真实 LLM、外部 benchmark 或任何用户/模型生成命令；Web/API 仍按计划留在 M5。本轮停留在 `feat/m4-regularization-budgets`，未暂存或提交。
+M0–M5a 已验收。M5b、M6、M7 未开始。本轮停留在 `feat/m5a-read-only-dashboard`，未推送、合并 main 或重写历史。
