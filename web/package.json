@@ -7,6 +7,7 @@
     "dev": "vite --host 127.0.0.1",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "test:e2e": "playwright test --config playwright.config.ts",
     "build": "tsc --noEmit && vite build"
   },
   "dependencies": {
@@ -15,6 +16,7 @@
     "react-router-dom": "7.9.4"
   },
   "devDependencies": {
+    "@playwright/test": "1.65.1",
     "@testing-library/jest-dom": "6.8.0",
     "@testing-library/react": "16.3.0",
     "@types/react": "19.1.16",

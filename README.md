@@ -36,25 +36,19 @@ python -m evoagent show --experiment-id YOUR_EXPERIMENT_ID --db .evoagent/demo.s
 
 The evoagent console command is installed by the editable package as an equivalent entry point. To run a different validated config, use python -m evoagent run --config configs/demo.yaml --db .evoagent/demo.sqlite3. Resume an interrupted run with python -m evoagent resume --experiment-id YOUR_EXPERIMENT_ID --db .evoagent/demo.sqlite3.
 
-The SQLite database and its WAL files are local runtime data and are ignored by Git. The M1 engine is single-process. M5a adds a durable job queue and health-reporting worker; the worker remains idle and does not run queued experiments until M5b.
+The SQLite database and its WAL files are local runtime data and are ignored by Git. The M1 engine is single-process. M5a adds a durable job queue and health-reporting worker; M5b enables that worker to execute queued runs.
 
-## M5a read-only dashboard
+## M5b interactive dashboard
 
-M5a adds a read-only browser console backed by the same Engine and SQLite records. To create comparable deterministic records, start with:
-
-~~~powershell
-python -m evoagent ablation-demo --db .evoagent/m5a.sqlite3
-~~~
-
-Start the API, idle worker, and Vite app in three separate PowerShell terminals. Keep the same database path in each command:
+The React browser console uses the same Engine and SQLite records as the API and worker. Start the API, worker, and Vite app in three separate PowerShell terminals. Keep the same database path in each command:
 
 ~~~powershell
-$env:EVOAGENT_DB = ".evoagent\m5a.sqlite3"
-python -m uvicorn evoagent.api.app:app --host 127.0.0.1 --port 8000
+$env:EVOAGENT_DB = ".evoagent\m5b.sqlite3"
+.\.venv\Scripts\python.exe -m uvicorn evoagent.api.app:app --host 127.0.0.1 --port 8000
 ~~~
 
 ~~~powershell
-python -m evoagent.worker --db .evoagent\m5a.sqlite3
+.\.venv\Scripts\python.exe -m evoagent.worker --db .evoagent\m5b.sqlite3
 ~~~
 
 ~~~powershell
@@ -62,7 +56,7 @@ npm --prefix web ci
 npm --prefix web run dev
 ~~~
 
-Open `http://127.0.0.1:5173/experiments`. The Vite server proxies `/api/v1` to the loopback API. The M5a worker reports health and polls durable jobs but does not execute them; creating, starting, cancelling, and resuming experiments are not part of this stage.
+Open `http://127.0.0.1:5173/experiments`. The Vite server proxies `/api/v1` to the loopback API. Use **New experiment** to select a registered strategy and dataset, then create and start a DEMO run. Run requests are persisted before the API returns; the worker executes them asynchronously. Run controls support cancellation and checkpoint-based resume. M5a introduced the read-only views, comparison, lineage, and export pages; M5b adds experiment creation and run controls.
 
 ## M1 and M3 budget rules
 
@@ -90,4 +84,4 @@ python -m compileall -q evoagent
 - docs/STATUS.md: verified progress and actual command results
 - docs/REFERENCES.md: prior art and attribution
 
-M5a implements the read-only browser console, API, and durable idle worker. Experiment creation and run controls remain in M5b; no M5b or M6 work is included here.
+M5a and M5b implement the browser console, API, durable worker, experiment creation, and interactive run controls. M6 and M7 have not started.

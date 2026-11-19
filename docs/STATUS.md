@@ -1,6 +1,6 @@
 # EvoAgent — 验收进度
 
-**当前结论：M0–M5a 已验收（2026-11-17）。** M5a 后端全量回归 99 passed、1 skipped；Ruff、mypy、compileall、前端类型检查、6 项页面测试和生产构建通过。API/SQLite 对照确认 Gate 分数、缺失用量、reserve、预算及 JSON/CSV 导出一致；评分契约不匹配返回 409。用户提供的浏览器截图记录了详情页和谱系页首次加载的 `INVALID_API_RESPONSE`；修复 SQLite 请求连接跨线程关闭后，实际从新页面直接打开复验成功，无需点击 Retry。英文/中文切换和跨页面保留通过页面测试。所有实验记录均为确定性 DEMO fixture，不代表真实编码性能提升。
+**当前结论：M0–M5b 已验收（2026-11-19）。** M5b 完成网页创建实验、幂等异步队列、worker 执行/取消/恢复与浏览器 E2E。后端全量回归 108 passed、1 skipped；Ruff、mypy、compileall、前端 8 项测试、typecheck、生产构建和 Playwright E2E 通过。Edge E2E 实际创建并运行 Hill Climb 与 PPC DEMO，覆盖重复提交、取消/恢复、worker 意外退出/重启、任务结果、策略比较、谱系、JSON/CSV 下载、不兼容评分字段中文提示及 API/worker 重启后的历史记录。M5a 的不兼容比较浏览器场景已补验。所有实验记录均为确定性 DEMO fixture，不代表真实编码性能提升。
 
 | 里程碑 | 状态 | 验收证据 |
 |---|---|---|
@@ -10,7 +10,7 @@
 | M3 | 验收通过 | 修复 lesson 必须由匹配的已完成 Train probe attempt 支持，且在读取策略上下文前重验。全量 pytest 64 passed、2 skipped；Ruff、MyPy、compileall、diff 检查通过。独立新库 DEMO：4 个 Train 探针、2 次 Compose、9 个 attempt、5 条唯一认证；两处恢复断点均通过。 |
 | M4 | 验收通过 | 在原 M4 验收上补修 wall-time 截止与 token 启动前预检。全量 pytest 84 passed、1 skipped；Ruff、mypy、compileall、diff 检查通过。复测了 1 秒 / 0.4 秒慢评测取消、max_tokens=1 零 attempt、stop/reserve、部分用量、重试恢复、5/6 attempt 对照及过滤开关对照。 |
 | M5a | 实现及浏览器验收通过 | 只读 API、SQLite 持久任务轮询/idle worker、四个 React 页面、JSON/CSV 导出已完成。99 passed、1 skipped；Ruff、mypy、compileall、前端 typecheck、6 项页面测试和 build 通过。三策略 DEMO 与 SQLite/API/导出一致；不匹配评分契约返回 `409 INCOMPARABLE_CONTRACT`。详情、谱系、比较和语言切换均有页面验收记录。 |
-| M5b | 未开始 | — |
+| M5b | 验收通过 | M5b API、worker 和网页交互已分批提交；108 passed、1 skipped，Ruff/mypy/compileall、Vitest 8 项、typecheck、build、Playwright E2E 均通过。详见下方 M5b 验收记录。 |
 | M6 | 未开始 | — |
 | M7 | 未开始 | — |
 
@@ -230,12 +230,56 @@ npm --prefix web run dev
 - **不兼容比较的证据边界：** 当前浏览器数据库中的契约不匹配样本为 initialized 状态，而 `/compare` 只提供已完成记录，因此本轮无法在真实页面选择该样本来展示服务端差异字段。既有实际 HTTP 验收记录为 `409 INCOMPARABLE_CONTRACT`、`differing_fields=["evaluation_tasks"]`；本轮中文组件测试用模拟的服务端响应验证 `evaluation_tasks` 字段及中文错误文案。真实浏览器不兼容比较截图仍待有已完成不兼容样本时补验。
 - **本轮修复及复测：** 仅增加 API 错误文案翻译，并补足对应组件覆盖；没有改 API、SQLite 或策略逻辑。最终 `.\web` 下 `npm test` 通过 7 项，`npm run typecheck` 通过，`npm run build` 通过。新增比较断言首次运行时误把本地预检查提示当作 API 错误正文；按页面实际流程修正断言后，完整测试通过。
 
-### M5a 尚存限制
+### M5a 当时限制及后续补验
 
 - Windows junction 测试因当前账户权限返回 `Access is denied` 而跳过；本次没有通过提权重跑该项。
-- 前端执行了 Vitest 页面测试和人工浏览器验收，未配置或运行 Playwright E2E。用户已于 2026-11-19 确认 JSON/CSV 下载；不兼容比较的真实页面展示仍待已完成的不兼容样本补证。
-- M5a worker 只轮询/报告持久队列并保持 idle，不执行任务；新建实验及 start/cancel/resume 流程留给 M5b。
+- M5a 验收时尚未配置或运行 Playwright E2E；M5b 已通过真实 Edge 浏览器补验创建、运行、比较、下载、取消/恢复及重启保留历史。中文不兼容比较实际显示差异字段 `evaluation_tasks`，证据见 M5b E2E 记录。
+- M5a worker 当时只报告心跳并保持 idle；M5b 已实现队列执行、取消和检查点恢复，见下方记录。
 - DEMO 为确定性 fixture，不是模型或编码任务表现；没有调用真实模型或执行候选代码。
+
+## M5b 网页创建与异步运行验收
+
+- **网页创建：** `/experiments/new` 从注册策略和数据集创建实验，并将实验配置持久化；页面使用类型化 API 客户端。DEMO 启动请求携带 `Idempotency-Key`，API 将运行任务持久化到 SQLite 后返回 `202 Accepted`，独立 M5a worker 负责执行。重复点击/重试相同键与相同请求体会返回原 job，不重复排队；不同请求体冲突。
+- **执行、取消与恢复：** worker 复用持久租约、心跳和 Engine 检查点。取消后可以恢复；worker 在 baseline 已认证后被强制退出，租约过期并重启后，同一任务恢复完成，baseline attempt 和认证仍各为两条（没有重复认证或重复执行已完成 baseline）。终态页面刷新任务、候选、代次和事件，显示 SQLite 持久化状态。
+- **本机启动命令（Windows PowerShell）：** 从仓库根目录分别在三个终端启动 API、worker 和 Vite；保持同一 SQLite 路径。打开 `http://127.0.0.1:5173/experiments`，选择已注册策略和数据集后可创建 DEMO 实验并启动运行。
+
+```powershell
+$env:EVOAGENT_DB = ".evoagent\m5b.sqlite3"
+.\.venv\Scripts\python.exe -m uvicorn evoagent.api.app:app --host 127.0.0.1 --port 8000
+```
+
+```powershell
+.\.venv\Scripts\python.exe -m evoagent.worker --db .evoagent\m5b.sqlite3
+```
+
+```powershell
+npm --prefix web run dev
+```
+
+### M5b 实际检查与结果
+
+环境：Windows、Python 3.14.6、Node/npm、仓库 `.venv`、Microsoft Edge。Playwright 使用隔离 SQLite `.evoagent/m5b-playwright-1qzXoD/acceptance.sqlite3`，API `127.0.0.1:18000`、Vite `127.0.0.1:15174`；没有复用或修改其他本机服务的数据。
+
+| 命令/检查 | 结果 |
+|---|---|
+| `.\.venv\Scripts\python.exe -m pytest -q` | PASS — 108 passed、1 skipped，679.72 秒；唯一跳过为 Windows 无权限创建真实 symlink（`WinError 1314`）；另有一条 Starlette/AnyIO 弃用告警。 |
+| `.\.venv\Scripts\python.exe -m pytest tests/test_api_control.py tests/test_api_read.py tests/test_worker.py -q` | PASS — 24 passed，92.80 秒。 |
+| `.\.venv\Scripts\python.exe -m ruff check .` | PASS — All checks passed。 |
+| `.\.venv\Scripts\python.exe -m mypy evoagent` | PASS — 36 个源文件无类型问题。 |
+| `.\.venv\Scripts\python.exe -m compileall -q evoagent tests` | PASS — 退出码 0。 |
+| `npm test`（`web/`） | PASS — Vitest 8 项通过。 |
+| `npm run typecheck`（`web/`） | PASS — `tsc --noEmit`。 |
+| `npm run build`（`web/`） | PASS — TypeScript 检查及 Vite 生产构建完成。 |
+| `npm run test:e2e`（`web/`） | PASS — 提交前复跑 Playwright 1 项通过，1.3 分钟；Edge Chromium，报告 `.evoagent/m5b-playwright-results.json`。 |
+| Playwright：创建 Hill Climb、相同 `Idempotency-Key` 重提、取消后恢复 | PASS — 两次启动响应均为 202 且指向同一 job；取消状态持久化，恢复后完成。 SQLite 核对 job 数为 2、baseline attempt/certification 各 2。 |
+| Playwright：baseline 后 worker 退出并重启 | PASS — 重启后任务完成，`attempt_number=2`；DB 核对只有 1 个 job、baseline attempt/certification 各 2。 |
+| Playwright：Hill Climb 与 PPC DEMO、结果/谱系/比较/导出 | PASS — 两条策略实验完成；逐任务 Gate 矩阵和 PPC 第二代 lesson/evidence 可见；JSON 有 8 个 task、CSV 有 8 条任务行；策略评分可比。 |
+| Playwright：中文不兼容对照及服务重启 | PASS — 中文错误具体指出 `evaluation_tasks`；停止并重启 API/worker 后，实验列表仍可见 Hill Climb、PPC、崩溃恢复实验及不兼容 DEMO。 |
+| `git diff --cached --check`、最终 `git diff --check` | PASS — 提交前暂存差异和最终工作树差异无空白错误。 |
+
+**浏览器证据：** `.evoagent/m5b-playwright-ujUaq4/evidence.txt` 记录本次 Hill Climb、PPC、不兼容样本 ID 和比较截图路径；截图为 `comparison.png` 与 `incompatible-compare-zh.png`。Playwright 数据库、截图和 JSON 报告均是本地验收产物，不纳入提交。E2E 驱动文件为 `web/e2e/interactive_runs.spec.ts`，并含隔离 worker harness、DEMO seed 与 SQLite 结果核验脚本。
+
+**边界与待验证项：** M5b 验收只使用确定性本机 DEMO fixture；没有调用真实模型、执行模型生成代码或声称性能提升。真实 symlink 用例仍受 Windows 权限限制而跳过；该项不属于 M5b 功能 Gate。M6、M7 未开始。
 
 ## Git 与范围边界
 
@@ -243,4 +287,4 @@ M0 初始提交为 `3efe2f814870ad493eef47c165f673e3e237d092`，M1 最终验收�
 
 ## 后续里程碑（仅摘要）
 
-M0–M5a 已验收。M5b、M6、M7 未开始。本轮停留在 `feat/m5a-read-only-dashboard`，未推送、合并 main 或重写历史。
+M0–M5b 已验收。M6、M7 未开始。本轮停留在 `feat/m5b-interactive-runs` 本地分支；未推送、合并 main 或重写历史。
