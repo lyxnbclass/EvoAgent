@@ -124,9 +124,14 @@ class InteractiveRunApiTests(unittest.TestCase):
         job_id = started.json()["job_id"]
 
         with SQLiteStore(self.database) as store:
-            store.claim_next_job("test-worker", process_id=123)
+            claim = store.claim_next_job("test-worker", process_id=123)
+            assert claim is not None
             with self.assertRaises(SimulatedInterruption):
-                EvolutionEngine(store).run(experiment_id, interrupt_after_certifications=1)
+                EvolutionEngine(store).run(
+                    experiment_id,
+                    interrupt_after_certifications=1,
+                    lease=claim.lease,
+                )
             expiry = (datetime.now(UTC) + timedelta(seconds=40)).isoformat()
             self.assertEqual(store.reconcile_expired_jobs(now=expiry), 1)
 

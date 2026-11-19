@@ -188,8 +188,9 @@ class ReadOnlyDashboardAPITests(unittest.TestCase):
                 idempotency_key="api-job-read",
                 request_fingerprint=request_fingerprint,
             )
-            store.claim_next_job("api-worker", process_id=1001)
-            store.fail_job(job.job_id, "api-worker", "Bearer secret-value")
+            claim = store.claim_next_job("api-worker", process_id=1001)
+            assert claim is not None
+            store.fail_job(claim.lease, "Bearer secret-value")
 
         response = self.client.get(f"/api/v1/jobs/{job.job_id}")
         self.assertEqual(response.status_code, 200)

@@ -16,6 +16,7 @@ from evoagent.core.engine import (
 from evoagent.core.engine_contracts import EvolutionState
 from evoagent.storage.sqlite_store import (
     ExperimentCheckpoint,
+    JobLeaseLostError,
     SQLiteStore,
     StoredJob,
 )
@@ -56,10 +57,11 @@ class PersistentWorker:
         return job.job_id
 
     def _execute(self, job: StoredJob) -> None:
+        lease = job.lease
+
         def heartbeat(checkpoint: ExperimentCheckpoint) -> None:
             self.store.heartbeat_job(
-                job.job_id,
-                self.worker_id,
+                lease,
                 lease_seconds=self.lease_seconds,
                 stage_checkpoint=checkpoint.state.value,
                 progress={
@@ -77,20 +79,30 @@ class PersistentWorker:
                 job.experiment_id,
                 on_checkpoint=heartbeat,
                 should_cancel=cancellation_requested,
+                lease=lease,
             )
-        except CooperativeCancellation:
-            self.store.cancel_job(job.job_id, self.worker_id)
-            print(f"EvoAgent worker cancelled {job.job_id} at a persisted checkpoint.")
-        except Exception as exc:
-            self.store.fail_job(job.job_id, self.worker_id, type(exc).__name__)
-            print(f"EvoAgent worker failed {job.job_id}: {type(exc).__name__}.")
-        else:
             if checkpoint.state is EvolutionState.COMPLETED:
-                self.store.complete_job(job.job_id, self.worker_id)
+                self.store.complete_job(lease)
                 print(f"EvoAgent worker completed {job.job_id}.")
             else:
-                self.store.fail_job(job.job_id, self.worker_id, "UnexpectedEngineState")
+                self.store.fail_job(lease, "UnexpectedEngineState")
                 print(f"EvoAgent worker stopped {job.job_id} in an unexpected state.")
+        except CooperativeCancellation:
+            try:
+                self.store.cancel_job(lease)
+            except JobLeaseLostError:
+                print(f"EvoAgent worker lost the lease for {job.job_id} during cancellation.")
+                return
+            print(f"EvoAgent worker cancelled {job.job_id} at a persisted checkpoint.")
+        except JobLeaseLostError:
+            print(f"EvoAgent worker lost the lease for {job.job_id}; execution stopped.")
+        except Exception as exc:
+            try:
+                self.store.fail_job(lease, type(exc).__name__)
+            except JobLeaseLostError:
+                print(f"EvoAgent worker lost the lease for {job.job_id}; execution stopped.")
+                return
+            print(f"EvoAgent worker failed {job.job_id}: {type(exc).__name__}.")
 
     def run_forever(self) -> None:
         print(f"EvoAgent worker {self.worker_id} polling every {self.poll_seconds}s.")

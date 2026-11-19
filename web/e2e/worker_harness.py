@@ -15,8 +15,8 @@ from evoagent.core.engine import EvolutionEngine as RealEvolutionEngine
 from evoagent.core.engine_contracts import EvolutionState
 from evoagent.storage.sqlite_store import (
     ExperimentCheckpoint,
+    JobLease,
     SQLiteStore,
-    StoredJob,
 )
 from evoagent.worker import PersistentWorker
 
@@ -34,6 +34,7 @@ class CheckpointControlledEngine:
         *,
         on_checkpoint: Callable[[ExperimentCheckpoint], None] | None = None,
         should_cancel: Callable[[], bool] | None = None,
+        lease: JobLease | None = None,
     ) -> ExperimentCheckpoint:
         experiment = self.store.get_experiment(experiment_id)
         name = experiment.config.name
@@ -54,6 +55,18 @@ class CheckpointControlledEngine:
                 return
             marker_name = "cancel-ready" if name == cancel_name else "crash-ready"
             marker = marker_directory / f"{marker_name}-{experiment_id}"
+            if name == crash_name:
+                if lease is None:
+                    raise RuntimeError("crash-recovery E2E requires a worker lease")
+                self.store.heartbeat_job(
+                    lease,
+                    lease_seconds=3,
+                    stage_checkpoint=current.state.value,
+                    progress={
+                        "generation": current.current_generation,
+                        "phase": current.state.value,
+                    },
+                )
             marker.touch()
             if name == cancel_name:
                 while self.store.get_job(job.job_id).status is not JobStatus.CANCEL_REQUESTED:
@@ -67,18 +80,8 @@ class CheckpointControlledEngine:
             experiment_id,
             on_checkpoint=checkpoint,
             should_cancel=should_cancel,
+            lease=lease,
         )
-
-
-class CheckpointControlledWorker(PersistentWorker):
-    def _execute(self, job: StoredJob) -> None:
-        experiment = self.store.get_experiment(job.experiment_id)
-        if (
-            experiment.config.name == os.environ.get("E2E_CRASH_EXPERIMENT_NAME")
-            and job.attempt_number == 1
-        ):
-            self.lease_seconds = 3
-        super()._execute(job)
 
 
 def main() -> int:
@@ -88,7 +91,7 @@ def main() -> int:
     args = parser.parse_args()
     worker_module.__dict__["EvolutionEngine"] = CheckpointControlledEngine
     with SQLiteStore(args.db) as store:
-        CheckpointControlledWorker(
+        PersistentWorker(
             store,
             poll_seconds=args.poll_seconds,
             lease_seconds=30,
