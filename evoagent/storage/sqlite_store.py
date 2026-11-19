@@ -7,6 +7,7 @@ import sqlite3
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -52,6 +53,18 @@ class AttemptLimitExceeded(StoreIntegrityError):
     """Raised atomically when an experiment has no evaluation-attempt slots left."""
 
 
+class JobLeaseLostError(StoreIntegrityError):
+    """Raised when a worker attempts to write after losing its job lease."""
+
+
+@dataclass(frozen=True, slots=True)
+class JobLease:
+    job_id: str
+    experiment_id: str
+    worker_id: str
+    token: str
+
+
 @dataclass(frozen=True, slots=True)
 class ExperimentCheckpoint:
     experiment_id: str
@@ -94,12 +107,19 @@ class StoredJob:
     stage_checkpoint: str | None
     progress: dict[str, object]
     worker_id: str | None
+    lease_token: str | None
     lease_expires_at: str | None
     heartbeat_at: str | None
     error: str | None
     created_at: str
     updated_at: str
     finished_at: str | None
+
+    @property
+    def lease(self) -> JobLease:
+        if self.worker_id is None or self.lease_token is None:
+            raise JobLeaseLostError("durable job has no active worker lease")
+        return JobLease(self.job_id, self.experiment_id, self.worker_id, self.lease_token)
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,7 +132,7 @@ class WorkerHealth:
 class SQLiteStore:
     """Single-process, single-writer SQLite store with immutable score receipts."""
 
-    _SCHEMA_VERSION = 9
+    _SCHEMA_VERSION = 11
 
     def __init__(self, database: str | Path) -> None:
         database_text = str(database)
@@ -133,6 +153,10 @@ class SQLiteStore:
         self._connection.execute("PRAGMA foreign_keys = ON")
         self._connection.execute("PRAGMA busy_timeout = 30000")
         self._connection.execute("PRAGMA journal_mode = WAL")
+        self._active_job_lease: ContextVar[JobLease | None] = ContextVar(
+            "evoagent_active_job_lease",
+            default=None,
+        )
         self._migrate()
 
     def close(self) -> None:
@@ -148,11 +172,43 @@ class SQLiteStore:
     def _transaction(self) -> Iterator[None]:
         self._connection.execute("BEGIN IMMEDIATE")
         try:
+            lease = self._active_job_lease.get()
+            if lease is not None:
+                self._assert_job_lease_locked(lease)
             yield
             self._connection.commit()
         except BaseException:
             self._connection.rollback()
             raise
+
+    @contextmanager
+    def enforce_job_lease(self, lease: JobLease | None) -> Iterator[None]:
+        """Require every store write in this execution to retain one claim identity."""
+        if lease is None:
+            yield
+            return
+        token: Token[JobLease | None] = self._active_job_lease.set(lease)
+        try:
+            yield
+        finally:
+            self._active_job_lease.reset(token)
+
+    def _assert_job_lease_locked(self, lease: JobLease) -> None:
+        row = self._connection.execute(
+            "SELECT experiment_id, worker_id, lease_token, status, lease_expires_at FROM jobs "
+            "WHERE job_id = ?",
+            (lease.job_id,),
+        ).fetchone()
+        if (
+            row is None
+            or str(row["experiment_id"]) != lease.experiment_id
+            or str(row["worker_id"]) != lease.worker_id
+            or str(row["lease_token"]) != lease.token
+            or str(row["status"]) not in {"running", "cancel_requested"}
+            or row["lease_expires_at"] is None
+            or datetime.fromisoformat(str(row["lease_expires_at"])) <= datetime.now(UTC)
+        ):
+            raise JobLeaseLostError("worker no longer owns the active durable job lease")
 
     def _migrate(self) -> None:
         version_row = self._connection.execute("PRAGMA user_version").fetchone()
@@ -160,6 +216,13 @@ class SQLiteStore:
         if version > self._SCHEMA_VERSION:
             raise StoreIntegrityError("database schema is newer than this EvoAgent version")
         if version == self._SCHEMA_VERSION:
+            return
+        if version == 10:
+            self._upgrade_job_lease_schema()
+            return
+        if version == 9:
+            self._upgrade_job_request_schema()
+            self._upgrade_job_lease_schema()
             return
         if version == 1:
             self._connection.executescript(
@@ -476,6 +539,7 @@ class SQLiteStore:
                 stage_checkpoint TEXT,
                 progress_json TEXT NOT NULL DEFAULT '{}',
                 worker_id TEXT REFERENCES worker_instances(worker_id),
+                lease_token TEXT,
                 lease_expires_at TEXT,
                 heartbeat_at TEXT,
                 error TEXT,
@@ -489,6 +553,20 @@ class SQLiteStore:
             );
             CREATE INDEX IF NOT EXISTS jobs_by_status_created
                 ON jobs(status, created_at, job_id);
+            CREATE TABLE IF NOT EXISTS job_requests (
+                idempotency_key TEXT PRIMARY KEY,
+                experiment_id TEXT NOT NULL REFERENCES experiments(experiment_id),
+                operation TEXT NOT NULL CHECK(operation IN ('run', 'resume')),
+                request_fingerprint TEXT NOT NULL,
+                job_id TEXT NOT NULL REFERENCES jobs(job_id),
+                created_at TEXT NOT NULL
+            );
+            INSERT OR IGNORE INTO job_requests (
+                idempotency_key, experiment_id, operation, request_fingerprint,
+                job_id, created_at
+            )
+            SELECT idempotency_key, experiment_id, operation, request_fingerprint,
+                job_id, created_at FROM jobs;
             CREATE UNIQUE INDEX IF NOT EXISTS one_active_job_per_experiment
                 ON jobs(experiment_id)
                 WHERE status IN ('queued', 'running', 'cancel_requested', 'interrupted');
@@ -501,16 +579,69 @@ class SQLiteStore:
                 ))
                 OR (OLD.status = 'interrupted' AND NEW.status IN ('queued', 'running'))
                 OR (OLD.status = 'cancel_requested' AND NEW.status IN (
-                    'running', 'cancelled', 'interrupted'
+                    'completed', 'failed', 'cancelled', 'interrupted'
                 ))
             )
             BEGIN
                 SELECT RAISE(ABORT, 'illegal durable job status transition');
             END;
-            PRAGMA user_version = 9;
+            PRAGMA user_version = 11;
             COMMIT;
             """
         )
+
+    def _upgrade_job_request_schema(self) -> None:
+        self._connection.executescript(
+            """
+            BEGIN IMMEDIATE;
+            CREATE TABLE IF NOT EXISTS job_requests (
+                idempotency_key TEXT PRIMARY KEY,
+                experiment_id TEXT NOT NULL REFERENCES experiments(experiment_id),
+                operation TEXT NOT NULL CHECK(operation IN ('run', 'resume')),
+                request_fingerprint TEXT NOT NULL,
+                job_id TEXT NOT NULL REFERENCES jobs(job_id),
+                created_at TEXT NOT NULL
+            );
+            INSERT OR IGNORE INTO job_requests (
+                idempotency_key, experiment_id, operation, request_fingerprint,
+                job_id, created_at
+            )
+            SELECT idempotency_key, experiment_id, operation, request_fingerprint,
+                job_id, created_at FROM jobs;
+            DROP TRIGGER IF EXISTS job_status_transition_guard;
+            CREATE TRIGGER job_status_transition_guard
+            BEFORE UPDATE OF status ON jobs
+            WHEN NOT (
+                (OLD.status = 'queued' AND NEW.status IN ('running', 'cancelled'))
+                OR (OLD.status = 'running' AND NEW.status IN (
+                    'running', 'completed', 'failed', 'interrupted', 'cancel_requested'
+                ))
+                OR (OLD.status = 'interrupted' AND NEW.status IN ('queued', 'running'))
+                OR (OLD.status = 'cancel_requested' AND NEW.status IN (
+                    'completed', 'failed', 'cancelled', 'interrupted'
+                ))
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'illegal durable job status transition');
+            END;
+            PRAGMA user_version = 10;
+            COMMIT;
+            """
+        )
+
+    def _upgrade_job_lease_schema(self) -> None:
+        with self._transaction():
+            columns = {
+                str(row["name"])
+                for row in self._connection.execute("PRAGMA table_info(jobs)")
+            }
+            if "lease_token" not in columns:
+                self._connection.execute("ALTER TABLE jobs ADD COLUMN lease_token TEXT")
+            self._connection.execute(
+                "UPDATE jobs SET lease_token = lower(hex(randomblob(16))) "
+                "WHERE status IN ('running', 'cancel_requested') AND lease_token IS NULL"
+            )
+            self._connection.execute("PRAGMA user_version = 11")
 
     def _install_ppc_schema(self) -> None:
         self._connection.executescript(
@@ -1081,26 +1212,84 @@ class SQLiteStore:
             raise ValueError("request_fingerprint must be a SHA-256 digest")
         with self._transaction():
             experiment = self._connection.execute(
-                "SELECT experiment_id FROM experiments WHERE experiment_id = ?",
+                "SELECT experiment_id, state FROM experiments WHERE experiment_id = ?",
                 (experiment_id,),
             ).fetchone()
             if experiment is None:
                 raise KeyError(f"unknown experiment: {experiment_id}")
-            existing = self._connection.execute(
-                "SELECT * FROM jobs WHERE idempotency_key = ?",
+            existing_request = self._connection.execute(
+                "SELECT * FROM job_requests WHERE idempotency_key = ?",
                 (idempotency_key,),
             ).fetchone()
-            if existing is not None:
-                job = self._job_from_row(existing)
+            if existing_request is not None:
                 if (
-                    job.experiment_id != experiment_id
-                    or job.operation != operation
-                    or job.request_fingerprint != request_fingerprint
+                    str(existing_request["experiment_id"]) != experiment_id
+                    or str(existing_request["operation"]) != operation
+                    or str(existing_request["request_fingerprint"]) != request_fingerprint
                 ):
                     raise StoreIntegrityError(
                         "idempotency key was already used for a different job request"
                     )
-                return job, False
+                return self.get_job(str(existing_request["job_id"])), False
+
+            experiment_state = EvolutionState(str(experiment["state"]))
+            interrupted_row = None
+            if operation == "resume":
+                interrupted_row = self._connection.execute(
+                    "SELECT * FROM jobs WHERE experiment_id = ? AND status = 'interrupted' "
+                    "ORDER BY updated_at DESC, job_id DESC LIMIT 1",
+                    (experiment_id,),
+                ).fetchone()
+            can_resume_initial_state = (
+                operation == "resume"
+                and experiment_state is EvolutionState.INITIALIZED
+                and interrupted_row is not None
+            )
+            is_allowed_state = (
+                experiment_state is EvolutionState.INITIALIZED
+                if operation == "run"
+                else experiment_state is EvolutionState.INTERRUPTED or can_resume_initial_state
+            )
+            if not is_allowed_state:
+                raise StoreIntegrityError(
+                    f"experiment cannot accept {operation} from {experiment_state.value}"
+                )
+
+            if operation == "resume":
+                if interrupted_row is not None:
+                    job_id = str(interrupted_row["job_id"])
+                    now = self._now()
+                    self._connection.execute(
+                        """
+                        UPDATE jobs SET status = 'queued', operation = 'resume',
+                            attempt_number = attempt_number + 1, error = NULL,
+                            updated_at = ?, finished_at = NULL
+                        WHERE job_id = ? AND status = 'interrupted'
+                        """,
+                        (now, job_id),
+                    )
+                    self._connection.execute(
+                        """
+                        INSERT INTO job_requests (
+                            idempotency_key, experiment_id, operation,
+                            request_fingerprint, job_id, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            idempotency_key,
+                            experiment_id,
+                            operation,
+                            request_fingerprint,
+                            job_id,
+                            now,
+                        ),
+                    )
+                    row = self._connection.execute(
+                        "SELECT * FROM jobs WHERE job_id = ?", (job_id,)
+                    ).fetchone()
+                    if row is None:
+                        raise StoreIntegrityError("resumed durable job disappeared")
+                    return self._job_from_row(row), True
 
             job_id = f"job-{uuid.uuid4().hex}"
             now = self._now()
@@ -1128,6 +1317,22 @@ class SQLiteStore:
                 raise StoreIntegrityError(
                     "experiment already has an active durable job"
                 ) from exc
+            self._connection.execute(
+                """
+                INSERT INTO job_requests (
+                    idempotency_key, experiment_id, operation,
+                    request_fingerprint, job_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    idempotency_key,
+                    experiment_id,
+                    operation,
+                    request_fingerprint,
+                    job_id,
+                    now,
+                ),
+            )
             row = self._connection.execute(
                 "SELECT * FROM jobs WHERE job_id = ?", (job_id,)
             ).fetchone()
@@ -1142,6 +1347,23 @@ class SQLiteStore:
         if row is None:
             raise KeyError(f"unknown job: {job_id}")
         return self._job_from_row(row)
+
+    def latest_job_for_experiment(self, experiment_id: str) -> StoredJob | None:
+        row = self._connection.execute(
+            "SELECT * FROM jobs WHERE experiment_id = ? "
+            "ORDER BY created_at DESC, job_id DESC LIMIT 1",
+            (experiment_id,),
+        ).fetchone()
+        return self._job_from_row(row) if row is not None else None
+
+    def latest_active_job_for_experiment(self, experiment_id: str) -> StoredJob | None:
+        row = self._connection.execute(
+            "SELECT * FROM jobs WHERE experiment_id = ? "
+            "AND status IN ('queued', 'running', 'cancel_requested') "
+            "ORDER BY created_at DESC, job_id DESC LIMIT 1",
+            (experiment_id,),
+        ).fetchone()
+        return self._job_from_row(row) if row is not None else None
 
     def peek_next_job(self) -> StoredJob | None:
         """Read the next durable operation without claiming it for execution."""
@@ -1165,6 +1387,7 @@ class SQLiteStore:
             raise ValueError("process_id and lease_seconds must be positive")
         now = self._now()
         lease_expiry = (datetime.fromisoformat(now) + timedelta(seconds=lease_seconds)).isoformat()
+        lease_token = uuid.uuid4().hex
         self.reconcile_expired_jobs(now=now)
         with self._transaction():
             self._connection.execute(
@@ -1195,13 +1418,15 @@ class SQLiteStore:
             cursor = self._connection.execute(
                 """
                 UPDATE jobs SET status = 'running', attempt_number = attempt_number + ?,
-                    worker_id = ?, lease_expires_at = ?, heartbeat_at = ?, error = NULL,
+                    worker_id = ?, lease_token = ?, lease_expires_at = ?,
+                    heartbeat_at = ?, error = NULL,
                     updated_at = ?
                 WHERE job_id = ? AND status = ?
                 """,
                 (
                     attempt_increment,
                     worker_id,
+                    lease_token,
                     lease_expiry,
                     now,
                     now,
@@ -1220,8 +1445,7 @@ class SQLiteStore:
 
     def heartbeat_job(
         self,
-        job_id: str,
-        worker_id: str,
+        lease: JobLease,
         *,
         lease_seconds: int = 30,
         stage_checkpoint: str | None = None,
@@ -1235,11 +1459,14 @@ class SQLiteStore:
         now = self._now()
         lease_expiry = (datetime.fromisoformat(now) + timedelta(seconds=lease_seconds)).isoformat()
         with self._transaction():
+            self._assert_job_lease_locked(lease)
             cursor = self._connection.execute(
                 """
                 UPDATE jobs SET lease_expires_at = ?, heartbeat_at = ?,
                     stage_checkpoint = ?, progress_json = ?, updated_at = ?
-                WHERE job_id = ? AND worker_id = ? AND status = 'running'
+                WHERE job_id = ? AND worker_id = ? AND lease_token = ?
+                  AND status IN ('running', 'cancel_requested')
+                  AND lease_expires_at > ?
                 """,
                 (
                     lease_expiry,
@@ -1247,75 +1474,146 @@ class SQLiteStore:
                     stage_checkpoint,
                     progress_json,
                     now,
-                    job_id,
-                    worker_id,
+                    lease.job_id,
+                    lease.worker_id,
+                    lease.token,
+                    now,
                 ),
             )
             if cursor.rowcount != 1:
-                raise StoreIntegrityError("worker no longer owns the durable job lease")
+                raise JobLeaseLostError("worker no longer owns the durable job lease")
             self._connection.execute(
                 "UPDATE worker_instances SET status = 'working', last_seen_at = ? "
                 "WHERE worker_id = ?",
-                (now, worker_id),
+                (now, lease.worker_id),
             )
             row = self._connection.execute(
-                "SELECT * FROM jobs WHERE job_id = ?", (job_id,)
+                "SELECT * FROM jobs WHERE job_id = ?", (lease.job_id,)
             ).fetchone()
         if row is None:
             raise StoreIntegrityError("heartbeated durable job disappeared")
         return self._job_from_row(row)
 
-    def complete_job(self, job_id: str, worker_id: str) -> StoredJob:
-        return self._finish_job(job_id, worker_id, JobStatus.COMPLETED, None)
+    def complete_job(self, lease: JobLease) -> StoredJob:
+        return self._finish_job(lease, JobStatus.COMPLETED, None)
 
-    def fail_job(self, job_id: str, worker_id: str, error: str) -> StoredJob:
+    def cancel_job(self, lease: JobLease) -> StoredJob:
+        return self._finish_job(lease, JobStatus.CANCELLED, None)
+
+    def fail_job(self, lease: JobLease, error: str) -> StoredJob:
         safe_error = " ".join(error.split())[:500] or "worker reported an unspecified error"
-        return self._finish_job(job_id, worker_id, JobStatus.FAILED, safe_error)
+        return self._finish_job(lease, JobStatus.FAILED, safe_error)
 
     def _finish_job(
         self,
-        job_id: str,
-        worker_id: str,
+        lease: JobLease,
         status: JobStatus,
         error: str | None,
     ) -> StoredJob:
         now = self._now()
         with self._transaction():
+            self._assert_job_lease_locked(lease)
             cursor = self._connection.execute(
                 """
-                UPDATE jobs SET status = ?, worker_id = NULL, lease_expires_at = NULL,
+                UPDATE jobs SET status = ?, worker_id = NULL, lease_token = NULL,
+                    lease_expires_at = NULL,
                     error = ?, finished_at = ?, updated_at = ?
-                WHERE job_id = ? AND worker_id = ? AND status = 'running'
+                WHERE job_id = ? AND worker_id = ? AND lease_token = ?
+                  AND status IN ('running', 'cancel_requested')
+                  AND lease_expires_at > ?
                 """,
-                (status.value, error, now, now, job_id, worker_id),
+                (
+                    status.value,
+                    error,
+                    now,
+                    now,
+                    lease.job_id,
+                    lease.worker_id,
+                    lease.token,
+                    now,
+                ),
             )
             if cursor.rowcount != 1:
-                raise StoreIntegrityError("only the current worker lease can finish a job")
+                raise JobLeaseLostError("only the current worker lease can finish a job")
             self._connection.execute(
                 "UPDATE worker_instances SET status = 'idle', last_seen_at = ? "
                 "WHERE worker_id = ?",
-                (now, worker_id),
+                (now, lease.worker_id),
             )
             row = self._connection.execute(
-                "SELECT * FROM jobs WHERE job_id = ?", (job_id,)
+                "SELECT * FROM jobs WHERE job_id = ?", (lease.job_id,)
             ).fetchone()
         if row is None:
             raise StoreIntegrityError("finished durable job disappeared")
         return self._job_from_row(row)
 
+    def request_job_cancellation(self, job_id: str) -> StoredJob:
+        now = self._now()
+        with self._transaction():
+            row = self._connection.execute(
+                "SELECT * FROM jobs WHERE job_id = ?", (job_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"unknown job: {job_id}")
+            status = JobStatus(str(row["status"]))
+            if status is JobStatus.CANCEL_REQUESTED:
+                return self._job_from_row(row)
+            if status not in {JobStatus.QUEUED, JobStatus.RUNNING}:
+                raise StoreIntegrityError(f"job cannot be cancelled from {status.value}")
+            next_status = (
+                JobStatus.CANCELLED if status is JobStatus.QUEUED else JobStatus.CANCEL_REQUESTED
+            )
+            self._connection.execute(
+                """
+                UPDATE jobs SET status = ?, updated_at = ?,
+                    finished_at = CASE WHEN ? = 'cancelled' THEN ? ELSE finished_at END,
+                    worker_id = CASE WHEN ? = 'cancelled' THEN NULL ELSE worker_id END,
+                    lease_token = CASE WHEN ? = 'cancelled' THEN NULL ELSE lease_token END,
+                    lease_expires_at = CASE WHEN ? = 'cancelled' THEN NULL ELSE lease_expires_at END
+                WHERE job_id = ?
+                """,
+                (
+                    next_status.value,
+                    now,
+                    next_status.value,
+                    now,
+                    next_status.value,
+                    next_status.value,
+                    next_status.value,
+                    job_id,
+                ),
+            )
+            updated = self._connection.execute(
+                "SELECT * FROM jobs WHERE job_id = ?", (job_id,)
+            ).fetchone()
+        if updated is None:
+            raise StoreIntegrityError("cancelled durable job disappeared")
+        return self._job_from_row(updated)
+
     def reconcile_expired_jobs(self, *, now: str | None = None) -> int:
         current_time = now or self._now()
         with self._transaction():
-            cursor = self._connection.execute(
+            interrupted = self._connection.execute(
                 """
                 UPDATE jobs SET status = 'interrupted', worker_id = NULL,
-                    lease_expires_at = NULL, error = 'worker lease expired', updated_at = ?
-                WHERE status IN ('running', 'cancel_requested')
+                    lease_token = NULL, lease_expires_at = NULL,
+                    error = 'worker lease expired', updated_at = ?
+                WHERE status = 'running'
                   AND lease_expires_at <= ?
                 """,
                 (current_time, current_time),
             )
-        return cursor.rowcount
+            cancelled = self._connection.execute(
+                """
+                UPDATE jobs SET status = 'cancelled', worker_id = NULL,
+                    lease_token = NULL, lease_expires_at = NULL,
+                    error = 'cancellation completed after worker exit',
+                    finished_at = ?, updated_at = ?
+                WHERE status = 'cancel_requested' AND lease_expires_at <= ?
+                """,
+                (current_time, current_time, current_time),
+            )
+        return interrupted.rowcount + cancelled.rowcount
 
     def heartbeat_worker(
         self,
@@ -1379,6 +1677,7 @@ class SQLiteStore:
             stage_checkpoint=str(row["stage_checkpoint"]) if row["stage_checkpoint"] else None,
             progress=raw_progress,
             worker_id=str(row["worker_id"]) if row["worker_id"] else None,
+            lease_token=str(row["lease_token"]) if row["lease_token"] else None,
             lease_expires_at=(
                 str(row["lease_expires_at"]) if row["lease_expires_at"] else None
             ),

@@ -4,7 +4,13 @@ from __future__ import annotations
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from evoagent.core.contracts import Identifier
+from evoagent.core.contracts import (
+    BudgetLimits,
+    Identifier,
+    RegularizationOptions,
+    StrategyId,
+    TargetId,
+)
 
 
 class APIModel(BaseModel):
@@ -20,6 +26,76 @@ class ErrorDetail(APIModel):
 
 class ErrorEnvelope(APIModel):
     error: ErrorDetail
+
+
+class StrategyRegistryItem(APIModel):
+    id: StrategyId
+    label: str
+    regularization_available: bool
+
+
+class StrategyRegistryResponse(APIModel):
+    data: tuple[StrategyRegistryItem, ...]
+
+
+class DatasetRegistryItem(APIModel):
+    id: str
+    revision: str
+    mode: str
+    split_counts: dict[str, int]
+    digest: str
+
+
+class DatasetRegistryResponse(APIModel):
+    data: tuple[DatasetRegistryItem, ...]
+
+
+class ExperimentCreateRequest(APIModel):
+    name: str = Field(min_length=1, max_length=128)
+    dataset_id: Identifier = "local-demo-v1"
+    model_profile_id: Identifier = "deterministic-evaluator-v1"
+    strategy: StrategyId
+    regularization: RegularizationOptions = Field(default_factory=RegularizationOptions)
+    target_id: TargetId = TargetId.APPROVED_CODING_AGENT
+    budgets: BudgetLimits
+    seed: int = Field(default=42, strict=True, ge=0, le=2_147_483_647)
+
+
+class ExperimentCreatedResponse(APIModel):
+    experiment_id: str
+    name: str
+    strategy: StrategyId
+    mode: str
+    status: str
+    run_manifest_hash: str
+    score_comparability_key: str
+
+
+class EnqueueRunResponse(APIModel):
+    run_id: str
+    job_id: str
+    status: str
+    run_manifest_hash: str
+    score_comparability_key: str
+    mode: str
+
+
+class EmptyRunRequest(APIModel):
+    """Run and resume currently accept no options beyond their path and key."""
+
+
+class JobView(APIModel):
+    job_id: str
+    experiment_id: str
+    operation: str
+    status: str
+    attempt_number: int
+    stage_checkpoint: str | None
+    progress: dict[str, object]
+    heartbeat_at: str | None
+    created_at: str
+    updated_at: str
+    error: str | None
 
 
 class ScoreSummary(APIModel):
@@ -116,6 +192,7 @@ class ExperimentDetail(APIModel):
     usage: UsageSummary
     sealed_access: str = "final-only"
     last_error: str | None
+    latest_job: JobView | None = None
 
 
 class CandidateView(APIModel):
@@ -237,15 +314,3 @@ class ComparisonResponse(APIModel):
     require_equal_budget: bool
     differing_evaluation_fields: tuple[str, ...]
     runs: tuple[ComparisonRun, ...]
-
-
-class JobView(APIModel):
-    job_id: str
-    experiment_id: str
-    status: str
-    attempt_number: int
-    stage_checkpoint: str | None
-    heartbeat_at: str | None
-    created_at: str
-    updated_at: str
-    error: str | None

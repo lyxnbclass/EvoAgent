@@ -36,6 +36,7 @@ from evoagent.storage.sqlite_store import (
     ExperimentCheckpoint,
     SQLiteStore,
     StoredCertification,
+    StoredJob,
     StoreIntegrityError,
 )
 
@@ -102,6 +103,7 @@ class DashboardReadService:
     def experiment_detail(self, experiment_id: str) -> ExperimentDetail:
         checkpoint = self._checkpoint(experiment_id)
         config = checkpoint.config
+        latest_job = self.store.latest_job_for_experiment(experiment_id)
         split_counts = {
             role.value: sum(task.role is role for task in config.dataset.tasks)
             for role in EvaluationRole
@@ -136,6 +138,7 @@ class DashboardReadService:
             budget=self._budget(config),
             usage=self._usage(checkpoint),
             last_error=checkpoint.last_error,
+            latest_job=self.job_view(latest_job) if latest_job is not None else None,
         )
 
     def run_summary(self, run_id: str) -> RunSummary:
@@ -164,17 +167,25 @@ class DashboardReadService:
                 "job was not found",
                 status_code=404,
             ) from exc
+        return self.job_view(job)
+
+    @staticmethod
+    def job_view(job: StoredJob) -> JobView:
         safe_error = None
         if job.status.value == "failed":
             safe_error = "job failed; consult local worker logs"
         elif job.status.value == "interrupted":
             safe_error = "worker lease expired; the persisted checkpoint needs recovery"
+        elif job.status.value == "cancelled":
+            safe_error = "run cancelled at a safe checkpoint"
         return JobView(
             job_id=job.job_id,
             experiment_id=job.experiment_id,
+            operation=job.operation,
             status=job.status.value,
             attempt_number=job.attempt_number,
             stage_checkpoint=job.stage_checkpoint,
+            progress=job.progress,
             heartbeat_at=job.heartbeat_at,
             created_at=job.created_at,
             updated_at=job.updated_at,

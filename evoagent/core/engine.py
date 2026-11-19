@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from time import monotonic
 from typing import Any, cast
@@ -69,6 +70,8 @@ from evoagent.storage.candidate_git import CandidateGitStore
 from evoagent.storage.sqlite_store import (
     CandidateRecord,
     ExperimentCheckpoint,
+    JobLease,
+    JobLeaseLostError,
     SQLiteStore,
     StoredCertification,
     StoreIntegrityError,
@@ -91,6 +94,10 @@ class AttemptBudgetExceeded(EvolutionEngineError):
 
 class SimulatedInterruption(EvolutionEngineError):
     """Test hook used to model a process interruption at a durable boundary."""
+
+
+class CooperativeCancellation(EvolutionEngineError):
+    """Raised when a durable job is cancelled between persisted engine stages."""
 
 
 def _candidate_repository_root_for_database(database_path: Path) -> Path:
@@ -165,18 +172,57 @@ class EvolutionEngine:
         experiment_id: str,
         *,
         interrupt_after_certifications: int | None = None,
+        on_checkpoint: Callable[[ExperimentCheckpoint], None] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
+        lease: JobLease | None = None,
     ) -> ExperimentCheckpoint:
-        """Run or resume until completion; interruption injection is for recovery tests."""
+        """Run or resume at persisted checkpoints, optionally honoring worker controls."""
         if interrupt_after_certifications is not None and interrupt_after_certifications < 1:
             raise ValueError("interrupt_after_certifications must be positive")
+        try:
+            with self.store.enforce_job_lease(lease):
+                return self._run_with_error_handling(
+                    experiment_id,
+                    interrupt_after_certifications,
+                    on_checkpoint,
+                    should_cancel,
+                )
+        finally:
+            self._close_evaluation_runner()
+
+    def _run_with_error_handling(
+        self,
+        experiment_id: str,
+        interrupt_after_certifications: int | None,
+        on_checkpoint: Callable[[ExperimentCheckpoint], None] | None,
+        should_cancel: Callable[[], bool] | None,
+    ) -> ExperimentCheckpoint:
         try:
             checkpoint = self._prepare_run(experiment_id)
             if checkpoint.state in {EvolutionState.COMPLETED, EvolutionState.FAILED}:
                 return checkpoint
-            return self._run_until_terminal(experiment_id, interrupt_after_certifications)
+            return self._run_until_terminal(
+                experiment_id,
+                interrupt_after_certifications,
+                on_checkpoint,
+                should_cancel,
+            )
+        except CooperativeCancellation:
+            checkpoint = self.store.get_experiment(experiment_id)
+            if checkpoint.state not in {
+                EvolutionState.INITIALIZED,
+                EvolutionState.INTERRUPTED,
+                EvolutionState.FAILED,
+                EvolutionState.COMPLETED,
+                EvolutionState.RECORDED,
+            }:
+                self.store.mark_interrupted(experiment_id, checkpoint.state)
+            raise
         except SimulatedInterruption:
             checkpoint = self.store.get_experiment(experiment_id)
             self.store.mark_interrupted(experiment_id, checkpoint.state)
+            raise
+        except JobLeaseLostError:
             raise
         except AttemptBudgetExceeded as exc:
             self.store.fail_experiment(experiment_id, str(exc))
@@ -189,8 +235,6 @@ class EvolutionEngine:
                     type(exc).__name__,
                 )
             raise
-        finally:
-            self._close_evaluation_runner()
 
     def _prepare_run(self, experiment_id: str) -> ExperimentCheckpoint:
         checkpoint = self.store.get_experiment(experiment_id)
@@ -214,6 +258,8 @@ class EvolutionEngine:
         self,
         experiment_id: str,
         interrupt_after_certifications: int | None,
+        on_checkpoint: Callable[[ExperimentCheckpoint], None] | None,
+        should_cancel: Callable[[], bool] | None,
     ) -> ExperimentCheckpoint:
         created_certifications = 0
         while True:
@@ -222,6 +268,14 @@ class EvolutionEngine:
                 return checkpoint
             if checkpoint.state is EvolutionState.FAILED:
                 raise EvolutionEngineError(checkpoint.last_error or "experiment has failed")
+            if on_checkpoint is not None:
+                on_checkpoint(checkpoint)
+            if (
+                should_cancel is not None
+                and should_cancel()
+                and checkpoint.state is not EvolutionState.RECORDED
+            ):
+                raise CooperativeCancellation("run cancelled at a persisted checkpoint")
             created_certifications += self._advance(
                 checkpoint,
                 interrupt_after_certifications,

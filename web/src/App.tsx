@@ -3,6 +3,7 @@ import { ComparePage } from "./pages/ComparePage";
 import { ExperimentDetailPage } from "./pages/ExperimentDetailPage";
 import { ExperimentsPage } from "./pages/ExperimentsPage";
 import { LineagePage } from "./pages/LineagePage";
+import { NewExperimentPage } from "./pages/NewExperimentPage";
 import { LanguageProvider, useI18n } from "./i18n";
 
 function AppFrame() {
@@ -31,7 +32,7 @@ function AppFrame() {
         <div className="sidebar-foot">
           <span className="local-indicator" aria-hidden="true" />
           <span>{t("Local workspace")}</span>
-          <small>{t("Read-only dashboard · M5a")}</small>
+          <small>{t("Interactive DEMO · M5b")}</small>
         </div>
       </aside>
       <div className="main-column">
@@ -73,6 +74,7 @@ export function App() {
           <Route element={<AppFrame />}>
             <Route path="/" element={<Navigate to="/experiments" replace />} />
             <Route path="/experiments" element={<ExperimentsPage />} />
+            <Route path="/experiments/new" element={<NewExperimentPage />} />
             <Route path="/experiments/:experimentId" element={<ExperimentDetailPage />} />
             <Route path="/compare" element={<ComparePage />} />
             <Route path="/lineage/:experimentId" element={<LineagePage />} />

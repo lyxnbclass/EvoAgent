@@ -30,6 +30,72 @@ export type Budget = {
   unknown_token_reserve: number;
 };
 
+export type StrategyRegistryItem = {
+  id: "hill_climb" | "ppc";
+  label: string;
+  regularization_available: boolean;
+};
+
+export type StrategyRegistryResponse = { data: StrategyRegistryItem[] };
+
+export type DatasetRegistryItem = {
+  id: string;
+  revision: string;
+  mode: "DEMO" | "REAL";
+  split_counts: Record<string, number>;
+  digest: string;
+};
+
+export type DatasetRegistryResponse = { data: DatasetRegistryItem[] };
+
+export type ExperimentCreateRequest = {
+  name: string;
+  dataset_id: string;
+  model_profile_id: string;
+  strategy: "hill_climb" | "ppc";
+  regularization: {
+    enabled: boolean;
+    max_changed_files: number;
+    max_changed_lines: number;
+  };
+  target_id: string;
+  budgets: Budget;
+  seed: number;
+};
+
+export type ExperimentCreatedResponse = {
+  experiment_id: string;
+  name: string;
+  strategy: "hill_climb" | "ppc";
+  mode: "DEMO" | "REAL";
+  status: string;
+  run_manifest_hash: string;
+  score_comparability_key: string;
+};
+
+export type EnqueueRunResponse = {
+  run_id: string;
+  job_id: string;
+  status: string;
+  run_manifest_hash: string;
+  score_comparability_key: string;
+  mode: "DEMO" | "REAL";
+};
+
+export type JobView = {
+  job_id: string;
+  experiment_id: string;
+  operation: "run" | "resume";
+  status: string;
+  attempt_number: number;
+  stage_checkpoint: string | null;
+  progress: Record<string, string | number | boolean | null>;
+  heartbeat_at: string | null;
+  created_at: string;
+  updated_at: string;
+  error: string | null;
+};
+
 export type ExperimentListItem = {
   experiment_id: string;
   name: string;
@@ -86,6 +152,7 @@ export type ExperimentDetail = {
   usage: UsageSummary;
   sealed_access: string;
   last_error: string | null;
+  latest_job: JobView | null;
 };
 
 export type Candidate = {
@@ -201,6 +268,54 @@ export async function listExperiments(search = ""): Promise<ExperimentListRespon
 
 export async function getExperiment(experimentId: string): Promise<ExperimentDetail> {
   return fetchJson<ExperimentDetail>(`${API_PREFIX}/experiments/${encodeURIComponent(experimentId)}`);
+}
+
+export async function getStrategies(): Promise<StrategyRegistryResponse> {
+  return fetchJson<StrategyRegistryResponse>(`${API_PREFIX}/strategies`);
+}
+
+export async function getDatasets(): Promise<DatasetRegistryResponse> {
+  return fetchJson<DatasetRegistryResponse>(`${API_PREFIX}/datasets`);
+}
+
+export async function createExperiment(
+  request: ExperimentCreateRequest,
+): Promise<ExperimentCreatedResponse> {
+  return fetchJson<ExperimentCreatedResponse>(`${API_PREFIX}/experiments`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(request),
+  });
+}
+
+export async function startRun(
+  experimentId: string,
+  idempotencyKey: string,
+): Promise<EnqueueRunResponse> {
+  return fetchJson<EnqueueRunResponse>(
+    `${API_PREFIX}/experiments/${encodeURIComponent(experimentId)}/runs`,
+    { method: "POST", headers: { "Idempotency-Key": idempotencyKey } },
+  );
+}
+
+export async function cancelRun(runId: string): Promise<JobView> {
+  return fetchJson<JobView>(`${API_PREFIX}/runs/${encodeURIComponent(runId)}/cancel`, {
+    method: "POST",
+  });
+}
+
+export async function resumeRun(
+  runId: string,
+  idempotencyKey: string,
+): Promise<EnqueueRunResponse> {
+  return fetchJson<EnqueueRunResponse>(
+    `${API_PREFIX}/runs/${encodeURIComponent(runId)}/resume`,
+    { method: "POST", headers: { "Idempotency-Key": idempotencyKey } },
+  );
+}
+
+export async function getJob(jobId: string): Promise<JobView> {
+  return fetchJson<JobView>(`${API_PREFIX}/jobs/${encodeURIComponent(jobId)}`);
 }
 
 export async function getGenerations(runId: string): Promise<Generation[]> {

@@ -1,35 +1,44 @@
-"""FastAPI entry point for the local, read-only experiment dashboard."""
+"""FastAPI entry point for the local experiment dashboard and controls."""
 
 from __future__ import annotations
 
+import json
 import os
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, Query, Request
+from fastapi import Depends, FastAPI, Header, Query, Request
 from fastapi import Path as PathParam
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 from starlette.middleware.base import RequestResponseEndpoint
 from starlette.responses import Response
 
+from evoagent.api.control_service import DashboardControlService
 from evoagent.api.exports import render_task_csv
 from evoagent.api.read_service import DashboardError, DashboardReadService
 from evoagent.api.schemas import (
     CandidateListResponse,
     ComparisonRequest,
     ComparisonResponse,
+    DatasetRegistryResponse,
+    EmptyRunRequest,
+    EnqueueRunResponse,
     ErrorDetail,
     ErrorEnvelope,
     EventListResponse,
+    ExperimentCreatedResponse,
+    ExperimentCreateRequest,
     ExperimentDetail,
     ExperimentListResponse,
     GenerationListResponse,
     JobView,
     RunSummaryResponse,
+    StrategyRegistryResponse,
     TaskListResponse,
 )
 from evoagent.core.contracts import EvaluationRole, StrategyId
@@ -39,6 +48,20 @@ from evoagent.storage.sqlite_store import SQLiteStore, StoreIntegrityError
 API_PREFIX = "/api/v1"
 DEFAULT_DATABASE = Path(".evoagent/evoagent.sqlite3")
 _ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]*$"
+_EMPTY_RUN_BODY_OPENAPI = {
+    "requestBody": {
+        "required": False,
+        "content": {
+            "application/json": {
+                "schema": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "maxProperties": 0,
+                }
+            }
+        },
+    }
+}
 
 
 def create_app(database: str | Path | None = None) -> FastAPI:
@@ -52,7 +75,7 @@ def create_app(database: str | Path | None = None) -> FastAPI:
         CORSMiddleware,
         allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
         allow_methods=["GET", "POST", "OPTIONS"],
-        allow_headers=["Content-Type"],
+        allow_headers=["Content-Type", "Idempotency-Key"],
         allow_credentials=False,
     )
 
@@ -107,6 +130,29 @@ def create_app(database: str | Path | None = None) -> FastAPI:
     def store_dependency() -> Iterator[SQLiteStore]:
         with SQLiteStore(database_path) as store:
             yield store
+
+    @app.get(f"{API_PREFIX}/strategies", response_model=StrategyRegistryResponse)
+    def list_strategies(
+        store: SQLiteStore = Depends(store_dependency),  # noqa: B008
+    ) -> StrategyRegistryResponse:
+        return DashboardControlService(store).strategies()
+
+    @app.get(f"{API_PREFIX}/datasets", response_model=DatasetRegistryResponse)
+    def list_datasets(
+        store: SQLiteStore = Depends(store_dependency),  # noqa: B008
+    ) -> DatasetRegistryResponse:
+        return DashboardControlService(store).datasets()
+
+    @app.post(
+        f"{API_PREFIX}/experiments",
+        response_model=ExperimentCreatedResponse,
+        status_code=201,
+    )
+    def create_experiment(
+        body: ExperimentCreateRequest,
+        store: SQLiteStore = Depends(store_dependency),  # noqa: B008
+    ) -> ExperimentCreatedResponse:
+        return DashboardControlService(store).create_experiment(body)
 
     @app.get(f"{API_PREFIX}/health")
     def health(
@@ -210,6 +256,49 @@ def create_app(database: str | Path | None = None) -> FastAPI:
     ) -> JobView:
         return DashboardReadService(store).job(job_id)
 
+    @app.post(
+        f"{API_PREFIX}/experiments/{{experiment_id}}/runs",
+        response_model=EnqueueRunResponse,
+        status_code=202,
+        openapi_extra=_EMPTY_RUN_BODY_OPENAPI,
+    )
+    async def enqueue_run(
+        experiment_id: Annotated[
+            str, PathParam(min_length=1, max_length=96, pattern=_ID_PATTERN)
+        ],
+        idempotency_key: Annotated[
+            str, Header(alias="Idempotency-Key", min_length=1, max_length=128)
+        ],
+        request: Request,
+        store: SQLiteStore = Depends(store_dependency),  # noqa: B008
+    ) -> EnqueueRunResponse:
+        await _validate_empty_run_body(request)
+        return DashboardControlService(store).enqueue_run(experiment_id, idempotency_key)
+
+    @app.post(f"{API_PREFIX}/runs/{{run_id}}/cancel", response_model=JobView)
+    def cancel_run(
+        run_id: Annotated[str, PathParam(min_length=1, max_length=96, pattern=_ID_PATTERN)],
+        store: SQLiteStore = Depends(store_dependency),  # noqa: B008
+    ) -> JobView:
+        return DashboardControlService(store).cancel_run(run_id)
+
+    @app.post(
+        f"{API_PREFIX}/runs/{{run_id}}/resume",
+        response_model=EnqueueRunResponse,
+        status_code=202,
+        openapi_extra=_EMPTY_RUN_BODY_OPENAPI,
+    )
+    async def resume_run(
+        run_id: Annotated[str, PathParam(min_length=1, max_length=96, pattern=_ID_PATTERN)],
+        idempotency_key: Annotated[
+            str, Header(alias="Idempotency-Key", min_length=1, max_length=128)
+        ],
+        request: Request,
+        store: SQLiteStore = Depends(store_dependency),  # noqa: B008
+    ) -> EnqueueRunResponse:
+        await _validate_empty_run_body(request)
+        return DashboardControlService(store).resume_run(run_id, idempotency_key)
+
     @app.post(f"{API_PREFIX}/comparisons", response_model=ComparisonResponse)
     def compare_runs(
         comparison: ComparisonRequest,
@@ -264,6 +353,35 @@ def _error_response(
         )
     )
     return JSONResponse(status_code=status_code, content=envelope.model_dump(mode="json"))
+
+
+async def _validate_empty_run_body(request: Request) -> None:
+    body = await request.body()
+    if not body:
+        return
+    media_type = request.headers.get("content-type", "").split(";", maxsplit=1)[0]
+    if media_type.strip().lower() != "application/json":
+        raise DashboardError(
+            "VALIDATION_ERROR",
+            "run requests accept only an empty JSON object as a request body",
+            status_code=422,
+        )
+    try:
+        payload = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise DashboardError(
+            "VALIDATION_ERROR",
+            "run requests accept only an empty JSON object as a request body",
+            status_code=422,
+        ) from exc
+    try:
+        EmptyRunRequest.model_validate(payload)
+    except ValidationError as exc:
+        raise DashboardError(
+            "VALIDATION_ERROR",
+            "run requests accept only an empty JSON object as a request body",
+            status_code=422,
+        ) from exc
 
 
 def _worker_health(store: SQLiteStore) -> dict[str, str | None]:

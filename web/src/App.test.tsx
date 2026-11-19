@@ -42,7 +42,7 @@ function detail(): ExperimentDetail {
     metric_id: "task-pass-rate", metric_version: "1", evaluation_seed: 101, status: "completed", current_generation: 1,
     created_at: "2026-11-17T01:00:00+00:00", updated_at: "2026-11-17T01:01:00+00:00", frontier_candidate_id: "candidate-1",
     run_manifest_hash: "sha256:manifest-hash", score_comparability_key: "sha256:score-key", gate_score: score, budget, usage,
-    sealed_access: "final-only", last_error: null,
+    sealed_access: "final-only", last_error: null, latest_job: null,
   };
 }
 
@@ -68,8 +68,8 @@ function comparison(): ComparisonResponse {
   };
 }
 
-function jsonResponse(payload: unknown): Response {
-  return new Response(JSON.stringify(payload), { status: 200, headers: { "Content-Type": "application/json" } });
+function jsonResponse(payload: unknown, status = 200): Response {
+  return new Response(JSON.stringify(payload), { status, headers: { "Content-Type": "application/json" } });
 }
 
 beforeEach(() => {
@@ -77,6 +77,27 @@ beforeEach(() => {
   window.localStorage.clear();
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
+    if (url.endsWith("/strategies")) {
+      return jsonResponse({ data: [
+        { id: "hill_climb", label: "Hill Climb", regularization_available: false },
+        { id: "ppc", label: "PPC", regularization_available: true },
+      ] });
+    }
+    if (url.endsWith("/datasets")) {
+      return jsonResponse({ data: [{ id: "local-demo-v1", revision: "1", mode: "DEMO", split_counts: { train: 1, gate: 2, sealed: 0 }, digest: "sha256:demo" }] });
+    }
+    if (url.endsWith("/experiments") && init?.method === "POST") {
+      return jsonResponse({ experiment_id: "exp-created", name: "new-demo", strategy: "ppc", mode: "DEMO", status: "initialized", run_manifest_hash: "sha256:new", score_comparability_key: "sha256:score-key" }, 201);
+    }
+    if (url.endsWith("/experiments/exp-created/runs") && init?.method === "POST") {
+      return jsonResponse({ run_id: "exp-created", job_id: "job-created", status: "queued", run_manifest_hash: "sha256:new", score_comparability_key: "sha256:score-key", mode: "DEMO" }, 202);
+    }
+    if (url.endsWith("/jobs/job-created")) {
+      return jsonResponse({ job_id: "job-created", experiment_id: "exp-created", operation: "run", status: "queued", attempt_number: 1, stage_checkpoint: "initialized", progress: { generation: 0, phase: "initialized" }, heartbeat_at: "2026-11-19T00:00:00Z", created_at: "2026-11-19T00:00:00Z", updated_at: "2026-11-19T00:00:00Z", error: null });
+    }
+    if (url.endsWith("/experiments/exp-created")) {
+      return jsonResponse({ ...detail(), experiment_id: "exp-created", name: "new-demo", strategy: "ppc", status: "initialized", latest_job: null });
+    }
     if (url.includes("/experiments?page_size=100")) return jsonResponse(experiments);
     if (url.endsWith("/experiments/exp-hc")) return jsonResponse(detail());
     if (url.endsWith("/experiments/not-found-audit")) {
@@ -115,12 +136,32 @@ afterEach(() => {
   window.localStorage.clear();
 });
 
-describe("read-only dashboard pages", () => {
+describe("interactive dashboard pages", () => {
   it("shows persisted experiment rows and labels regularized PPC", async () => {
     render(<App />);
     expect(await screen.findByRole("heading", { name: "Experiments" })).toBeInTheDocument();
     expect(await screen.findByText("PPC + regularization")).toBeInTheDocument();
     expect(screen.getByText("demo-hill-climb")).toBeInTheDocument();
+  });
+
+  it("creates a registered PPC DEMO and queues it with an idempotency key", async () => {
+    render(<App />);
+    fireEvent.click(await screen.findByRole("link", { name: "New experiment" }));
+    expect(await screen.findByRole("heading", { name: "New experiment" })).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Experiment name"), { target: { value: "new-demo" } });
+    fireEvent.change(screen.getByLabelText("Strategy"), { target: { value: "ppc" } });
+    fireEvent.click(screen.getByLabelText("Enable PPC regularization ablation"));
+    fireEvent.click(screen.getByRole("button", { name: "Create experiment" }));
+    expect(await screen.findByRole("heading", { name: "new-demo" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Start DEMO run" }));
+    expect(await screen.findByText("queued")).toBeInTheDocument();
+    await waitFor(() => expect(fetch).toHaveBeenCalledWith(
+      "/api/v1/experiments/exp-created/runs",
+      expect.objectContaining({
+        method: "POST",
+        headers: expect.objectContaining({ "Idempotency-Key": expect.any(String) }),
+      }),
+    ));
   });
 
   it("switches languages and keeps the selected language across pages", async () => {

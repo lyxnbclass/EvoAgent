@@ -1,6 +1,12 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 
+type ProcessGlobal = typeof globalThis & {
+  process?: { env?: Record<string, string | undefined> };
+};
+
+const apiProxy = (globalThis as ProcessGlobal).process?.env?.EVOAGENT_API_PROXY;
+
 export default defineConfig({
   plugins: [react()],
   server: {
@@ -9,7 +15,7 @@ export default defineConfig({
     strictPort: true,
     proxy: {
       "/api/v1": {
-        target: "http://127.0.0.1:8000",
+        target: apiProxy ?? "http://127.0.0.1:8000",
         changeOrigin: false,
       },
     },
