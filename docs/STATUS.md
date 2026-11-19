@@ -288,3 +288,27 @@ M0 初始提交为 `3efe2f814870ad493eef47c165f673e3e237d092`，M1 最终验收�
 ## 后续里程碑（仅摘要）
 
 M0–M5b 已验收。M6、M7 未开始。本轮停留在 `feat/m5b-interactive-runs` 本地分支；未推送、合并 main 或重写历史。
+
+### 2026-11-19 审核 P1/P2 修复与复测
+
+- **P1 租约隔离：** SQLite schema 升至 v11，为每次领取生成独立 `lease_token`。Engine 把 `JobLease(job_id, experiment_id, worker_id, token)` 作用域传给所有 store 写事务；事务在 `BEGIN IMMEDIATE` 后校验 job 状态、租约身份和过期时间，再执行状态转换、`fail_experiment`、attempt 与认证等写入。旧 worker 失租时以 `JobLeaseLostError` 退出，Engine 不再把实验标记为失败；CLI 不带 job lease 的直接运行保持原行为。v10 数据库迁移会为仍运行中的 job 赋新 token。
+- **P1 回归场景：** `test_lost_worker_cannot_write_after_same_worker_id_reclaims_job` 暂停旧 worker 于 `ANALYZING`，强制租约过期后用相同 worker ID 再领取；新 worker 推进到 `PROPOSING` 后释放旧 worker。旧 worker 的状态转换、`fail_experiment`、已完成 attempt 和认证写回均被拒，新 worker 完成同一 job；job `attempt_number=2`，baseline attempt 与认证记录前后 ID 不变。另覆盖取消请求先于完成写入时，当前租约仍可正确提交完成状态。
+- **P2 请求体契约：** `POST /experiments/{id}/runs` 与 `POST /runs/{id}/resume` 没有可配置请求项；省略 body 和 `{}` 是同一有效请求。非空字段、JSON `null`、数组、标量及非 JSON 内容返回 `422 VALIDATION_ERROR`。相同 key 和相同有效操作重提返回原 job；用同 key 请求另一个实验/操作返回 `409 IDEMPOTENCY_KEY_CONFLICT`。OpenAPI 与 `API_CONTRACT.md` 已同步这一口径。
+- **P2 SQLite 核对：** API 测试并发发出 8 个相同 key 请求，均返回 `202` 和同一 job；省略 body 后以 `{}` 重试也复用原 job。非支持 body 不创建 job，跨实验复用 key 返回 409；SQLite 中对应实验最终各只有 1 个 job 和 1 条 job request 记录。
+- **E2E harness 与故障注入：** `web/e2e/worker_harness.py` 的 checkpoint 控制包装器接收并透传 worker 租约。最终复跑前，沙箱内启动 API 被回环连接 `EACCES` 阻止；沙箱外首次运行到 crash-recovery 用例时，baseline 阶段约 5.7 秒，而夹具在开始执行前就把租约缩到 3 秒，导致 worker 在 `ANALYZING` 心跳时先失租，预期 marker 未产生。修正为先完成该 checkpoint 心跳，再将夹具租约缩短到 3 秒并写 marker，确保测试实际覆盖旧 worker 退出、租约过期和重启接管。最终沙箱外完整 Playwright 通过，覆盖创建、API/worker 运行、取消恢复、worker 接管、比较、JSON/CSV 导出、中文 `evaluation_tasks` 不兼容提示和服务重启后历史保留。
+
+| 本轮命令/检查 | 实际结果 |
+|---|---|
+| `.\.venv\Scripts\python.exe -m pytest -q` | PASS — 114 passed、1 skipped，900.71 秒；1 条 Starlette/AnyIO 弃用告警。此前开发会话的 108 passed、1 skipped 是历史结果，与本轮分开记录。 |
+| 跳过项 `tests/test_m2_guardrails.py::CandidateGitSnapshotTests::test_symlink_in_candidate_worktree_fails_closed` | SKIPPED — Windows `WinError 1314`：当前账户没有创建 symlink 的权限；同一原因的定点复跑确认。 |
+| `.\.venv\Scripts\python.exe -m ruff check .` | PASS — All checks passed。 |
+| `.\.venv\Scripts\python.exe -m mypy evoagent` | PASS — 33 个源文件无类型问题。 |
+| `.\.venv\Scripts\python.exe -m compileall -q evoagent tests web/e2e` | PASS — 退出码 0。 |
+| `npm test`（`web/`） | PASS — Vitest 8 项通过。 |
+| `npm run typecheck`（`web/`） | PASS — `tsc --noEmit`。 |
+| `npm run build`（`web/`） | PASS — TypeScript 检查及 Vite production build 完成。 |
+| `npm run test:e2e`（`web/`，沙箱外） | PASS — Playwright 1 项通过，约 1.3 分钟；Edge Chromium、隔离 SQLite。最新沙箱内复跑因回环 `EACCES` 受阻；首次沙箱外复跑发现上述夹具租约时序问题，修正后全流程通过。 |
+| P1/P2 定点回归 | PASS — worker/API 专项 28 passed；随后新增迁移、同 ID 接管、取消完成竞态、并发入队、OpenAPI 与 body 校验用例也通过，并纳入上述全量 pytest。 |
+| `git diff --check 01bf3d3...HEAD` | PASS — 累计提交差异无 whitespace errors。 |
+
+本轮全量 pytest 的 114 passed、1 skipped 是最新结果；没有把开发会话的 108 passed、1 skipped 计入本轮。测试数据库、Playwright 报告/截图、构建产物和既有 `web/.vite/` 均未纳入提交；既有未跟踪文件保留。修复仍限于 M5b，不开始 M6。

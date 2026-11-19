@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import uuid
 from collections.abc import Iterator
@@ -13,6 +14,7 @@ from fastapi import Path as PathParam
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 from starlette.middleware.base import RequestResponseEndpoint
 from starlette.responses import Response
 
@@ -24,6 +26,7 @@ from evoagent.api.schemas import (
     ComparisonRequest,
     ComparisonResponse,
     DatasetRegistryResponse,
+    EmptyRunRequest,
     EnqueueRunResponse,
     ErrorDetail,
     ErrorEnvelope,
@@ -45,6 +48,20 @@ from evoagent.storage.sqlite_store import SQLiteStore, StoreIntegrityError
 API_PREFIX = "/api/v1"
 DEFAULT_DATABASE = Path(".evoagent/evoagent.sqlite3")
 _ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]*$"
+_EMPTY_RUN_BODY_OPENAPI = {
+    "requestBody": {
+        "required": False,
+        "content": {
+            "application/json": {
+                "schema": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "maxProperties": 0,
+                }
+            }
+        },
+    }
+}
 
 
 def create_app(database: str | Path | None = None) -> FastAPI:
@@ -243,16 +260,19 @@ def create_app(database: str | Path | None = None) -> FastAPI:
         f"{API_PREFIX}/experiments/{{experiment_id}}/runs",
         response_model=EnqueueRunResponse,
         status_code=202,
+        openapi_extra=_EMPTY_RUN_BODY_OPENAPI,
     )
-    def enqueue_run(
+    async def enqueue_run(
         experiment_id: Annotated[
             str, PathParam(min_length=1, max_length=96, pattern=_ID_PATTERN)
         ],
         idempotency_key: Annotated[
             str, Header(alias="Idempotency-Key", min_length=1, max_length=128)
         ],
+        request: Request,
         store: SQLiteStore = Depends(store_dependency),  # noqa: B008
     ) -> EnqueueRunResponse:
+        await _validate_empty_run_body(request)
         return DashboardControlService(store).enqueue_run(experiment_id, idempotency_key)
 
     @app.post(f"{API_PREFIX}/runs/{{run_id}}/cancel", response_model=JobView)
@@ -266,14 +286,17 @@ def create_app(database: str | Path | None = None) -> FastAPI:
         f"{API_PREFIX}/runs/{{run_id}}/resume",
         response_model=EnqueueRunResponse,
         status_code=202,
+        openapi_extra=_EMPTY_RUN_BODY_OPENAPI,
     )
-    def resume_run(
+    async def resume_run(
         run_id: Annotated[str, PathParam(min_length=1, max_length=96, pattern=_ID_PATTERN)],
         idempotency_key: Annotated[
             str, Header(alias="Idempotency-Key", min_length=1, max_length=128)
         ],
+        request: Request,
         store: SQLiteStore = Depends(store_dependency),  # noqa: B008
     ) -> EnqueueRunResponse:
+        await _validate_empty_run_body(request)
         return DashboardControlService(store).resume_run(run_id, idempotency_key)
 
     @app.post(f"{API_PREFIX}/comparisons", response_model=ComparisonResponse)
@@ -330,6 +353,35 @@ def _error_response(
         )
     )
     return JSONResponse(status_code=status_code, content=envelope.model_dump(mode="json"))
+
+
+async def _validate_empty_run_body(request: Request) -> None:
+    body = await request.body()
+    if not body:
+        return
+    media_type = request.headers.get("content-type", "").split(";", maxsplit=1)[0]
+    if media_type.strip().lower() != "application/json":
+        raise DashboardError(
+            "VALIDATION_ERROR",
+            "run requests accept only an empty JSON object as a request body",
+            status_code=422,
+        )
+    try:
+        payload = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise DashboardError(
+            "VALIDATION_ERROR",
+            "run requests accept only an empty JSON object as a request body",
+            status_code=422,
+        ) from exc
+    try:
+        EmptyRunRequest.model_validate(payload)
+    except ValidationError as exc:
+        raise DashboardError(
+            "VALIDATION_ERROR",
+            "run requests accept only an empty JSON object as a request body",
+            status_code=422,
+        ) from exc
 
 
 def _worker_health(store: SQLiteStore) -> dict[str, str | None]:

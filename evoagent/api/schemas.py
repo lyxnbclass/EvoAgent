@@ -80,6 +80,10 @@ class EnqueueRunResponse(APIModel):
     mode: str
 
 
+class EmptyRunRequest(APIModel):
+    """Run and resume currently accept no options beyond their path and key."""
+
+
 class JobView(APIModel):
     job_id: str
     experiment_id: str

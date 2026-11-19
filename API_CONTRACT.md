@@ -61,6 +61,14 @@
 }
 ```
 
+`POST /experiments/{id}/runs` and `POST /runs/{id}/resume` currently have no
+request options. Omit the request body or send `{}`; both represent the same
+empty request. A non-empty object, JSON `null`, array, or scalar is rejected
+with `422 VALIDATION_ERROR`. The idempotency fingerprint covers the operation
+and experiment ID, so repeating the key for the same operation and run returns
+the original job, while reusing it for another run or operation returns
+`409 IDEMPOTENCY_KEY_CONFLICT`.
+
 **POST** `/comparisons`:
 ```json
 {"run_ids": ["run_001", "run_002"], "require_equal_budget": true}

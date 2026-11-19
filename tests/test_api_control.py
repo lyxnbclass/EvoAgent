@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -63,11 +64,47 @@ class InteractiveRunApiTests(unittest.TestCase):
         retried = self.client.post(
             f"/api/v1/experiments/{experiment_id}/runs",
             headers=headers,
+            json={},
         )
         self.assertEqual(queued.status_code, 202, queued.text)
         self.assertEqual(retried.status_code, 202, retried.text)
         self.assertEqual(queued.json()["job_id"], retried.json()["job_id"])
         self.assertEqual(queued.json()["status"], "queued")
+
+        unsupported_body = self.client.post(
+            f"/api/v1/experiments/{experiment_id}/runs",
+            headers=headers,
+            json={"seed": 43},
+        )
+        self.assertEqual(unsupported_body.status_code, 422)
+        self.assertEqual(unsupported_body.json()["error"]["code"], "VALIDATION_ERROR")
+        null_body = self.client.post(
+            f"/api/v1/experiments/{experiment_id}/runs",
+            headers={
+                "Idempotency-Key": "browser-run-null",
+                "Content-Type": "application/json",
+            },
+            content="null",
+        )
+        self.assertEqual(null_body.status_code, 422)
+        unsupported_bodies = (
+            ("browser-run-array", "application/json", "[]"),
+            ("browser-run-scalar", "application/json", "42"),
+            ("browser-run-text", "text/plain", "not json"),
+            ("browser-run-whitespace", "application/json", " "),
+        )
+        for key, content_type, content in unsupported_bodies:
+            with self.subTest(content_type=content_type, content=content):
+                response = self.client.post(
+                    f"/api/v1/experiments/{experiment_id}/runs",
+                    headers={
+                        "Idempotency-Key": key,
+                        "Content-Type": content_type,
+                    },
+                    content=content,
+                )
+                self.assertEqual(response.status_code, 422, response.text)
+                self.assertEqual(response.json()["error"]["code"], "VALIDATION_ERROR")
 
         detail = self.client.get(f"/api/v1/experiments/{experiment_id}").json()
         self.assertEqual(detail["latest_job"]["job_id"], queued.json()["job_id"])
@@ -94,6 +131,89 @@ class InteractiveRunApiTests(unittest.TestCase):
                 ).fetchone()[0],
                 1,
             )
+
+    def test_concurrent_duplicate_start_creates_one_job(self) -> None:
+        created = self._create("concurrent-idempotent-run")
+        experiment_id = created["experiment_id"]
+        headers = {"Idempotency-Key": "concurrent-browser-run"}
+
+        def enqueue_once(_: int) -> tuple[int, str]:
+            with TestClient(create_app(self.database)) as client:
+                response = client.post(
+                    f"/api/v1/experiments/{experiment_id}/runs",
+                    headers=headers,
+                )
+                return response.status_code, response.json()["job_id"]
+
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            responses = tuple(executor.map(enqueue_once, range(8)))
+
+        self.assertEqual({status for status, _ in responses}, {202})
+        self.assertEqual(len({job_id for _, job_id in responses}), 1)
+        with closing(sqlite3.connect(self.database)) as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT count(*) FROM jobs WHERE experiment_id = ?", (experiment_id,)
+                ).fetchone()[0],
+                1,
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT count(*) FROM job_requests WHERE experiment_id = ?",
+                    (experiment_id,),
+                ).fetchone()[0],
+                1,
+            )
+
+    def test_start_route_documents_the_empty_request_body_contract(self) -> None:
+        operation = self.client.get("/openapi.json").json()["paths"][
+            "/api/v1/experiments/{experiment_id}/runs"
+        ]["post"]
+        request_body = operation["requestBody"]
+        self.assertFalse(request_body["required"])
+        self.assertEqual(
+            request_body["content"]["application/json"]["schema"]["maxProperties"],
+            0,
+        )
+
+    def test_resume_rejects_unsupported_body_without_creating_another_job(self) -> None:
+        created = self._create("resume-body-validation")
+        experiment_id = created["experiment_id"]
+        started = self.client.post(
+            f"/api/v1/experiments/{experiment_id}/runs",
+            headers={"Idempotency-Key": "resume-body-run"},
+        )
+        with SQLiteStore(self.database) as store:
+            claim = store.claim_next_job(
+                "resume-body-worker",
+                process_id=234,
+                lease_seconds=300,
+            )
+            assert claim is not None
+            with self.assertRaises(SimulatedInterruption):
+                EvolutionEngine(store).run(
+                    experiment_id,
+                    interrupt_after_certifications=1,
+                    lease=claim.lease,
+                )
+            future = (datetime.now(UTC) + timedelta(seconds=301)).isoformat()
+            self.assertEqual(store.reconcile_expired_jobs(now=future), 1)
+
+        rejected = self.client.post(
+            f"/api/v1/runs/{experiment_id}/resume",
+            headers={"Idempotency-Key": "resume-body-request"},
+            json={"force": True},
+        )
+        self.assertEqual(rejected.status_code, 422)
+        self.assertEqual(rejected.json()["error"]["code"], "VALIDATION_ERROR")
+        with closing(sqlite3.connect(self.database)) as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT count(*) FROM jobs WHERE experiment_id = ?", (experiment_id,)
+                ).fetchone()[0],
+                1,
+            )
+        self.assertEqual(started.status_code, 202)
 
     def test_cancel_queued_and_resume_rejects_unstarted_experiment(self) -> None:
         created = self._create("cancel-before-claim")
