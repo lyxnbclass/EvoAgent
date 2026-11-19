@@ -222,10 +222,18 @@ npm --prefix web run dev
 | `GET http://127.0.0.1:8000/api/v1/health`；`GET http://127.0.0.1:5173/experiments` | PASS — API/DB 正常且 worker 在线；Vite 返回 HTTP 200。 |
 | 本机浏览器打开详情页、谱系页和策略对照 | PASS — 修复后直接新开详情和谱系页面，无需 Retry；按上表记录 Gate、N/A 用量和 reserve。 |
 
+### 2026-11-19 补充验收与修复
+
+- **导出文件（用户本机浏览器实测）：** 用户报告从页面点击 JSON、CSV 后均成功下载，并提供下载内容。JSON 中实验 ID 为 `experiment-e80866ff32a342dd8deb825895178444`，聚合 Gate 为 `2/2 = 1.0`，usage 为 5 attempts、16,384 reserved tokens，input/output tokens 与 cost 均为 `null`。CSV 提供 8 条任务记录，与随附 JSON 的 `tasks` 在实验 ID、候选/代次、角色、任务 ID、结果和逐任务 score 上一致；基线 Gate 行为 0.5/0.5，第一代为 1/1，第二代为 0/0。CSV 的 wall/token/cost 空字段对应 JSON/API 的 `null`，没有被写成 0。下载动作来自用户浏览器报告；字段核对依据用户提供的下载内容及既有 API/SQLite 验收记录。
+- **中文错误与跨页语言（本机浏览器复测）：** 用户提供的修复前截图显示侧栏和按钮为中文，但错误正文 `experiment was not found` 未翻译。原因是前端词典只含另一条 API 文案 `The requested experiment was not found.`。为实际 API 错误字符串增加 `未找到该实验。` 映射后，本机页面 `/experiments/not-found-audit` 显示中文错误、`NOT_FOUND` 错误码和“重试”按钮；从中文切换到英文再切回中文后进入 `/compare`，页面仍为中文。`web/src/App.test.tsx` 的 404 组件用例和现有跨页语言组件用例也通过。
+- **策略比较（本机浏览器实测）：** 选中三条已完成 DEMO 后，页面分别展示 Gate 分数可比性“可比”和搜索预算“相同”；三条 Gate 均为 2/2。用量/费用为 N/A，reserve 分别为 PPC+regularization 24,576、PPC 24,576、Hill Climb 16,384。API/SQLite 验收脚本已有对应服务端数据核对；本轮浏览器核对了页面状态与三条记录。
+- **不兼容比较的证据边界：** 当前浏览器数据库中的契约不匹配样本为 initialized 状态，而 `/compare` 只提供已完成记录，因此本轮无法在真实页面选择该样本来展示服务端差异字段。既有实际 HTTP 验收记录为 `409 INCOMPARABLE_CONTRACT`、`differing_fields=["evaluation_tasks"]`；本轮中文组件测试用模拟的服务端响应验证 `evaluation_tasks` 字段及中文错误文案。真实浏览器不兼容比较截图仍待有已完成不兼容样本时补验。
+- **本轮修复及复测：** 仅增加 API 错误文案翻译，并补足对应组件覆盖；没有改 API、SQLite 或策略逻辑。最终 `.\web` 下 `npm test` 通过 7 项，`npm run typecheck` 通过，`npm run build` 通过。新增比较断言首次运行时误把本地预检查提示当作 API 错误正文；按页面实际流程修正断言后，完整测试通过。
+
 ### M5a 尚存限制
 
 - Windows junction 测试因当前账户权限返回 `Access is denied` 而跳过；本次没有通过提权重跑该项。
-- 前端执行了 Vitest 页面测试和人工浏览器验收，未配置或运行 Playwright E2E；浏览器文件下载动作未单独点击，JSON/CSV 文件内容通过 API/SQLite 检查。
+- 前端执行了 Vitest 页面测试和人工浏览器验收，未配置或运行 Playwright E2E。用户已于 2026-11-19 确认 JSON/CSV 下载；不兼容比较的真实页面展示仍待已完成的不兼容样本补证。
 - M5a worker 只轮询/报告持久队列并保持 idle，不执行任务；新建实验及 start/cancel/resume 流程留给 M5b。
 - DEMO 为确定性 fixture，不是模型或编码任务表现；没有调用真实模型或执行候选代码。
 

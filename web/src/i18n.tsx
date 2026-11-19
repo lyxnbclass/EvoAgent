@@ -214,6 +214,7 @@ const chineseMessages: Record<string, string> = {
   "Different evaluation fields: {{fields}}": "不一致的评测字段：{{fields}}",
   "runs have different frozen Gate scoring contracts": "运行记录的冻结 Gate 评分契约不同",
   "runs from different modes cannot be compared": "不同模式的运行记录不能进行对照",
+  "experiment was not found": "未找到该实验。",
   "The requested experiment was not found.": "未找到请求的实验。",
   "completed": "已完成",
   "initialized": "已初始化",

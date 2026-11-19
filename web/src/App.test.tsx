@@ -79,6 +79,12 @@ beforeEach(() => {
     const url = String(input);
     if (url.includes("/experiments?page_size=100")) return jsonResponse(experiments);
     if (url.endsWith("/experiments/exp-hc")) return jsonResponse(detail());
+    if (url.endsWith("/experiments/not-found-audit")) {
+      return new Response(
+        JSON.stringify({ error: { code: "NOT_FOUND", message: "experiment was not found", details: {} } }),
+        { status: 404, headers: { "Content-Type": "application/json" } },
+      );
+    }
     if (url.endsWith("/generations")) return jsonResponse({ data: [generation] });
     if (url.endsWith("/candidates")) return jsonResponse({ data: generation.candidates });
     if (url.endsWith("/tasks?page_size=500")) return jsonResponse({ data: [], page: 1, page_size: 500, total: 0 });
@@ -143,6 +149,17 @@ describe("read-only dashboard pages", () => {
     expect(screen.getByRole("link", { name: "Export CSV" })).toHaveAttribute("href", "/api/v1/runs/exp-hc/export?format=csv");
   });
 
+  it("translates the API not-found error in Chinese", async () => {
+    window.localStorage.setItem("evoagent-language", "zh");
+    window.history.replaceState(null, "", "/experiments/not-found-audit");
+    render(<App />);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("未找到该实验。");
+    expect(alert).not.toHaveTextContent("experiment was not found");
+    expect(alert).toHaveTextContent("API 错误码：NOT_FOUND");
+    expect(screen.getByRole("button", { name: "重试" })).toBeInTheDocument();
+  });
+
   it("requests a comparable strategy result and shows budget inequality", async () => {
     window.history.replaceState(null, "", "/compare");
     render(<App />);
@@ -168,9 +185,11 @@ describe("read-only dashboard pages", () => {
     window.history.replaceState(null, "", "/compare");
     render(<App />);
     expect(await screen.findByText("3 selected")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Switch to Chinese" }));
     fireEvent.click(await screen.findByLabelText(/exp-mismatch/));
-    expect(await screen.findByRole("alert")).toHaveTextContent("different frozen Gate scoring contracts");
-    fireEvent.click(screen.getByRole("button", { name: "Check why comparison is blocked" }));
-    expect(await screen.findByText("Different evaluation fields: evaluation_tasks")).toBeInTheDocument();
+    expect(await screen.findByRole("alert")).toHaveTextContent("这些记录使用不同的冻结 Gate 评分契约，API 会拒绝直接对照。");
+    fireEvent.click(screen.getByRole("button", { name: "查看对照被拒绝的原因" }));
+    expect(await screen.findByText("运行记录的冻结 Gate 评分契约不同")).toBeInTheDocument();
+    expect(await screen.findByText("不一致的评测字段：evaluation_tasks")).toBeInTheDocument();
   });
 });
