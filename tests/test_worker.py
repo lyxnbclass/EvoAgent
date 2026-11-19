@@ -7,9 +7,16 @@ from tempfile import TemporaryDirectory
 
 from evoagent.core.config import hash_inputs
 from evoagent.core.contracts import JobStatus
+from evoagent.core.engine import CooperativeCancellation, EvolutionEngine, SimulatedInterruption
+from evoagent.core.engine_contracts import EvolutionState
 from evoagent.core.hashing import canonical_sha256
 from evoagent.fixtures import demo_experiment
-from evoagent.storage.sqlite_store import SQLiteStore, StoredJob, StoreIntegrityError
+from evoagent.storage.sqlite_store import (
+    ExperimentCheckpoint,
+    SQLiteStore,
+    StoredJob,
+    StoreIntegrityError,
+)
 from evoagent.worker import PersistentWorker
 
 
@@ -196,14 +203,90 @@ class PersistentSQLiteWorkerTests(unittest.TestCase):
         self.assertEqual(cancelled.status, JobStatus.CANCELLED)
         self.assertEqual(self.store.latest_job_for_experiment(self.experiment_id), cancelled)
 
-    def test_worker_polls_without_claiming_jobs_until_m5b_execution_is_enabled(self) -> None:
+    def test_cancel_at_engine_checkpoint_and_resume_without_repeating_baseline(self) -> None:
         job = self._enqueue()
-        worker = PersistentWorker(self.store, worker_id="idle-worker")
+        self.store.claim_next_job("worker-one", process_id=321)
+        requested = False
+
+        def cancel_after_baseline(checkpoint: ExperimentCheckpoint) -> None:
+            nonlocal requested
+            if checkpoint.state is EvolutionState.ANALYZING and not requested:
+                requested = True
+                self.store.request_job_cancellation(job.job_id)
+
+        with self.assertRaises(CooperativeCancellation):
+            EvolutionEngine(self.store).run(
+                self.experiment_id,
+                on_checkpoint=cancel_after_baseline,
+                should_cancel=lambda: (
+                    self.store.get_job(job.job_id).status is JobStatus.CANCEL_REQUESTED
+                ),
+            )
+        cancelled = self.store.cancel_job(job.job_id, "worker-one")
+        self.assertEqual(cancelled.status, JobStatus.CANCELLED)
+        self.assertEqual(
+            self.store.get_experiment(self.experiment_id).state,
+            EvolutionState.INTERRUPTED,
+        )
+
+        baseline_attempts = self._baseline_attempt_count()
+        self.assertEqual(baseline_attempts, 2)
+        resume_job, _ = self.store.enqueue_job(
+            self.experiment_id,
+            operation="resume",
+            idempotency_key="cancel-resume",
+            request_fingerprint=canonical_sha256(
+                {"operation": "resume", "experiment_id": self.experiment_id}
+            ),
+        )
+        worker = PersistentWorker(self.store, worker_id="resume-worker")
+        self.assertEqual(worker.poll_once(), resume_job.job_id)
+        self.assertEqual(self.store.get_job(resume_job.job_id).status, JobStatus.COMPLETED)
+        self.assertEqual(self._baseline_attempt_count(), baseline_attempts)
+
+    def test_worker_restart_reclaims_expired_job_without_repeating_completed_baseline(self) -> None:
+        job = self._enqueue()
+        self.store.claim_next_job("worker-before-exit", process_id=321, lease_seconds=1)
+        with self.assertRaises(SimulatedInterruption):
+            EvolutionEngine(self.store).run(
+                self.experiment_id,
+                interrupt_after_certifications=1,
+            )
+        self.assertEqual(
+            self.store.get_experiment(self.experiment_id).state,
+            EvolutionState.INTERRUPTED,
+        )
+        expires = (datetime.now(UTC) + timedelta(seconds=2)).isoformat()
+        self.assertEqual(self.store.reconcile_expired_jobs(now=expires), 1)
+
+        baseline_attempts = self._baseline_attempt_count()
+        worker = PersistentWorker(self.store, worker_id="worker-after-restart")
         self.assertEqual(worker.poll_once(), job.job_id)
-        self.assertEqual(self.store.get_job(job.job_id).status, JobStatus.QUEUED)
+        persisted = self.store.get_job(job.job_id)
+        self.assertEqual(persisted.status, JobStatus.COMPLETED)
+        self.assertEqual(persisted.attempt_number, 2)
+        self.assertEqual(self._baseline_attempt_count(), baseline_attempts)
+
+    def _baseline_attempt_count(self) -> int:
+        row = self.store._connection.execute(
+            "SELECT count(*) FROM evaluation_attempts "
+            "WHERE experiment_id = ? AND candidate_id LIKE 'baseline-%'",
+            (self.experiment_id,),
+        ).fetchone()
+        return int(row[0])
+
+    def test_worker_executes_claimed_demo_job_and_publishes_completion(self) -> None:
+        job = self._enqueue()
+        worker = PersistentWorker(self.store, worker_id="active-worker")
+        self.assertEqual(worker.poll_once(), job.job_id)
+        self.assertEqual(self.store.get_job(job.job_id).status, JobStatus.COMPLETED)
+        self.assertEqual(
+            self.store.get_experiment(self.experiment_id).state,
+            EvolutionState.COMPLETED,
+        )
         health = self.store.worker_health()
         self.assertEqual(health.status, "online")
-        self.assertEqual(health.worker_id, "idle-worker")
+        self.assertEqual(health.worker_id, "active-worker")
 
     def _enqueue(self) -> StoredJob:
         return self.store.enqueue_job(

@@ -518,7 +518,7 @@ class SQLiteStore:
                 ))
                 OR (OLD.status = 'interrupted' AND NEW.status IN ('queued', 'running'))
                 OR (OLD.status = 'cancel_requested' AND NEW.status IN (
-                    'running', 'cancelled', 'interrupted'
+                    'completed', 'failed', 'cancelled', 'interrupted'
                 ))
             )
             BEGIN
@@ -547,6 +547,22 @@ class SQLiteStore:
             )
             SELECT idempotency_key, experiment_id, operation, request_fingerprint,
                 job_id, created_at FROM jobs;
+            DROP TRIGGER IF EXISTS job_status_transition_guard;
+            CREATE TRIGGER job_status_transition_guard
+            BEFORE UPDATE OF status ON jobs
+            WHEN NOT (
+                (OLD.status = 'queued' AND NEW.status IN ('running', 'cancelled'))
+                OR (OLD.status = 'running' AND NEW.status IN (
+                    'running', 'completed', 'failed', 'interrupted', 'cancel_requested'
+                ))
+                OR (OLD.status = 'interrupted' AND NEW.status IN ('queued', 'running'))
+                OR (OLD.status = 'cancel_requested' AND NEW.status IN (
+                    'completed', 'failed', 'cancelled', 'interrupted'
+                ))
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'illegal durable job status transition');
+            END;
             PRAGMA user_version = 10;
             COMMIT;
             """
@@ -1170,8 +1186,9 @@ class SQLiteStore:
                     now = self._now()
                     self._connection.execute(
                         """
-                        UPDATE jobs SET status = 'queued', attempt_number = attempt_number + 1,
-                            error = NULL, updated_at = ?, finished_at = NULL
+                        UPDATE jobs SET status = 'queued', operation = 'resume',
+                            attempt_number = attempt_number + 1, error = NULL,
+                            updated_at = ?, finished_at = NULL
                         WHERE job_id = ? AND status = 'interrupted'
                         """,
                         (now, job_id),

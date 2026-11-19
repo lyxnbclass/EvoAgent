@@ -8,11 +8,21 @@ import time
 import uuid
 from pathlib import Path
 
-from evoagent.storage.sqlite_store import SQLiteStore
+from evoagent.core.contracts import JobStatus
+from evoagent.core.engine import (
+    CooperativeCancellation,
+    EvolutionEngine,
+)
+from evoagent.core.engine_contracts import EvolutionState
+from evoagent.storage.sqlite_store import (
+    ExperimentCheckpoint,
+    SQLiteStore,
+    StoredJob,
+)
 
 
 class PersistentWorker:
-    """Poll the durable queue and publish health while M5a has no run executor."""
+    """Claim durable jobs and execute the shared deterministic evolution engine."""
 
     def __init__(
         self,
@@ -20,29 +30,67 @@ class PersistentWorker:
         *,
         poll_seconds: int = 2,
         worker_id: str | None = None,
+        lease_seconds: int = 30,
     ) -> None:
         if poll_seconds < 1:
             raise ValueError("poll_seconds must be at least one second")
+        if lease_seconds < 3:
+            raise ValueError("lease_seconds must be at least three seconds")
         self.store = store
         self.poll_seconds = poll_seconds
+        self.lease_seconds = lease_seconds
         self.worker_id = worker_id or f"worker-{uuid.uuid4().hex}"
-        self._reported_job_id: str | None = None
 
     def poll_once(self) -> str | None:
-        """Reconcile expired leases, heartbeat, and inspect without claiming work."""
+        """Reconcile leases, claim one operation, and run it to a durable checkpoint."""
         self.store.reconcile_expired_jobs()
         self.store.heartbeat_worker(self.worker_id, os.getpid(), status="idle")
-        pending = self.store.peek_next_job()
-        if pending is None:
-            self._reported_job_id = None
+        job = self.store.claim_next_job(
+            self.worker_id,
+            process_id=os.getpid(),
+            lease_seconds=self.lease_seconds,
+        )
+        if job is None:
             return None
-        if pending.job_id != self._reported_job_id:
-            print(
-                f"M5a worker observed pending job {pending.job_id}; "
-                "execution is enabled in M5b."
+        self._execute(job)
+        return job.job_id
+
+    def _execute(self, job: StoredJob) -> None:
+        def heartbeat(checkpoint: ExperimentCheckpoint) -> None:
+            self.store.heartbeat_job(
+                job.job_id,
+                self.worker_id,
+                lease_seconds=self.lease_seconds,
+                stage_checkpoint=checkpoint.state.value,
+                progress={
+                    "generation": checkpoint.current_generation,
+                    "phase": checkpoint.state.value,
+                },
             )
-            self._reported_job_id = pending.job_id
-        return pending.job_id
+
+        def cancellation_requested() -> bool:
+            return self.store.get_job(job.job_id).status is JobStatus.CANCEL_REQUESTED
+
+        print(f"EvoAgent worker claimed {job.job_id} for {job.experiment_id}.")
+        try:
+            checkpoint = EvolutionEngine(self.store).run(
+                job.experiment_id,
+                on_checkpoint=heartbeat,
+                should_cancel=cancellation_requested,
+            )
+        except CooperativeCancellation:
+            self.store.cancel_job(job.job_id, self.worker_id)
+            print(f"EvoAgent worker cancelled {job.job_id} at a persisted checkpoint.")
+        except Exception as exc:
+            self.store.fail_job(job.job_id, self.worker_id, type(exc).__name__)
+            print(f"EvoAgent worker failed {job.job_id}: {type(exc).__name__}.")
+        else:
+            if checkpoint.state is EvolutionState.COMPLETED:
+                self.store.complete_job(job.job_id, self.worker_id)
+                print(f"EvoAgent worker completed {job.job_id}.")
+            else:
+                self.store.fail_job(job.job_id, self.worker_id, "UnexpectedEngineState")
+                print(f"EvoAgent worker stopped {job.job_id} in an unexpected state.")
 
     def run_forever(self) -> None:
         print(f"EvoAgent worker {self.worker_id} polling every {self.poll_seconds}s.")
