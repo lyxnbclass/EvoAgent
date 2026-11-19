@@ -16,6 +16,7 @@ from evoagent.api.exports import render_task_csv
 from evoagent.core.config import hash_inputs
 from evoagent.core.contracts import StrategyId
 from evoagent.core.engine import EvolutionEngine
+from evoagent.core.engine_contracts import EvolutionState
 from evoagent.core.hashing import canonical_sha256
 from evoagent.fixtures import demo_experiment
 from evoagent.storage.sqlite_store import SQLiteStore
@@ -175,7 +176,11 @@ class ReadOnlyDashboardAPITests(unittest.TestCase):
         self.assertEqual(health.json()["data"]["worker"]["status"], "offline")
 
         with SQLiteStore(self.database) as store:
-            experiment_id = store.list_experiments()[0].experiment_id
+            experiment_id = next(
+                checkpoint.experiment_id
+                for checkpoint in store.list_experiments()
+                if checkpoint.state is EvolutionState.INITIALIZED
+            )
             request_fingerprint = canonical_sha256({"experiment_id": experiment_id})
             job, _ = store.enqueue_job(
                 experiment_id,

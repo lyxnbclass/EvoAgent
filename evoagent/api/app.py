@@ -1,4 +1,4 @@
-"""FastAPI entry point for the local, read-only experiment dashboard."""
+"""FastAPI entry point for the local experiment dashboard and controls."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, Query, Request
+from fastapi import Depends, FastAPI, Header, Query, Request
 from fastapi import Path as PathParam
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -16,20 +16,26 @@ from fastapi.responses import JSONResponse
 from starlette.middleware.base import RequestResponseEndpoint
 from starlette.responses import Response
 
+from evoagent.api.control_service import DashboardControlService
 from evoagent.api.exports import render_task_csv
 from evoagent.api.read_service import DashboardError, DashboardReadService
 from evoagent.api.schemas import (
     CandidateListResponse,
     ComparisonRequest,
     ComparisonResponse,
+    DatasetRegistryResponse,
+    EnqueueRunResponse,
     ErrorDetail,
     ErrorEnvelope,
     EventListResponse,
+    ExperimentCreatedResponse,
+    ExperimentCreateRequest,
     ExperimentDetail,
     ExperimentListResponse,
     GenerationListResponse,
     JobView,
     RunSummaryResponse,
+    StrategyRegistryResponse,
     TaskListResponse,
 )
 from evoagent.core.contracts import EvaluationRole, StrategyId
@@ -52,7 +58,7 @@ def create_app(database: str | Path | None = None) -> FastAPI:
         CORSMiddleware,
         allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
         allow_methods=["GET", "POST", "OPTIONS"],
-        allow_headers=["Content-Type"],
+        allow_headers=["Content-Type", "Idempotency-Key"],
         allow_credentials=False,
     )
 
@@ -107,6 +113,29 @@ def create_app(database: str | Path | None = None) -> FastAPI:
     def store_dependency() -> Iterator[SQLiteStore]:
         with SQLiteStore(database_path) as store:
             yield store
+
+    @app.get(f"{API_PREFIX}/strategies", response_model=StrategyRegistryResponse)
+    def list_strategies(
+        store: SQLiteStore = Depends(store_dependency),  # noqa: B008
+    ) -> StrategyRegistryResponse:
+        return DashboardControlService(store).strategies()
+
+    @app.get(f"{API_PREFIX}/datasets", response_model=DatasetRegistryResponse)
+    def list_datasets(
+        store: SQLiteStore = Depends(store_dependency),  # noqa: B008
+    ) -> DatasetRegistryResponse:
+        return DashboardControlService(store).datasets()
+
+    @app.post(
+        f"{API_PREFIX}/experiments",
+        response_model=ExperimentCreatedResponse,
+        status_code=201,
+    )
+    def create_experiment(
+        body: ExperimentCreateRequest,
+        store: SQLiteStore = Depends(store_dependency),  # noqa: B008
+    ) -> ExperimentCreatedResponse:
+        return DashboardControlService(store).create_experiment(body)
 
     @app.get(f"{API_PREFIX}/health")
     def health(
@@ -209,6 +238,43 @@ def create_app(database: str | Path | None = None) -> FastAPI:
         store: SQLiteStore = Depends(store_dependency),  # noqa: B008
     ) -> JobView:
         return DashboardReadService(store).job(job_id)
+
+    @app.post(
+        f"{API_PREFIX}/experiments/{{experiment_id}}/runs",
+        response_model=EnqueueRunResponse,
+        status_code=202,
+    )
+    def enqueue_run(
+        experiment_id: Annotated[
+            str, PathParam(min_length=1, max_length=96, pattern=_ID_PATTERN)
+        ],
+        idempotency_key: Annotated[
+            str, Header(alias="Idempotency-Key", min_length=1, max_length=128)
+        ],
+        store: SQLiteStore = Depends(store_dependency),  # noqa: B008
+    ) -> EnqueueRunResponse:
+        return DashboardControlService(store).enqueue_run(experiment_id, idempotency_key)
+
+    @app.post(f"{API_PREFIX}/runs/{{run_id}}/cancel", response_model=JobView)
+    def cancel_run(
+        run_id: Annotated[str, PathParam(min_length=1, max_length=96, pattern=_ID_PATTERN)],
+        store: SQLiteStore = Depends(store_dependency),  # noqa: B008
+    ) -> JobView:
+        return DashboardControlService(store).cancel_run(run_id)
+
+    @app.post(
+        f"{API_PREFIX}/runs/{{run_id}}/resume",
+        response_model=EnqueueRunResponse,
+        status_code=202,
+    )
+    def resume_run(
+        run_id: Annotated[str, PathParam(min_length=1, max_length=96, pattern=_ID_PATTERN)],
+        idempotency_key: Annotated[
+            str, Header(alias="Idempotency-Key", min_length=1, max_length=128)
+        ],
+        store: SQLiteStore = Depends(store_dependency),  # noqa: B008
+    ) -> EnqueueRunResponse:
+        return DashboardControlService(store).resume_run(run_id, idempotency_key)
 
     @app.post(f"{API_PREFIX}/comparisons", response_model=ComparisonResponse)
     def compare_runs(

@@ -31,6 +31,7 @@ class PersistentSQLiteWorkerTests(unittest.TestCase):
         self._temporary_directory.cleanup()
 
     def test_schema_v8_migrates_to_durable_job_tables(self) -> None:
+        self.store._connection.execute("DROP TABLE job_requests")
         self.store._connection.execute("DROP TABLE jobs")
         self.store._connection.execute("DROP TABLE worker_instances")
         self.store._connection.execute("PRAGMA user_version = 8")
@@ -38,12 +39,36 @@ class PersistentSQLiteWorkerTests(unittest.TestCase):
 
         with SQLiteStore(self.database) as migrated:
             version = migrated._connection.execute("PRAGMA user_version").fetchone()[0]
-            self.assertEqual(version, 9)
+            self.assertEqual(version, 10)
             self.assertIsNotNone(
                 migrated._connection.execute(
                     "SELECT name FROM sqlite_master WHERE type='table' AND name='jobs'"
                 ).fetchone()
             )
+            self.assertIsNotNone(
+                migrated._connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='job_requests'"
+                ).fetchone()
+            )
+
+        self.store = SQLiteStore(self.database)
+
+    def test_schema_v9_migration_preserves_idempotency_records(self) -> None:
+        job = self._enqueue()
+        self.store._connection.execute("DROP TABLE job_requests")
+        self.store._connection.execute("PRAGMA user_version = 9")
+        self.store.close()
+
+        with SQLiteStore(self.database) as migrated:
+            version = migrated._connection.execute("PRAGMA user_version").fetchone()[0]
+            self.assertEqual(version, 10)
+            request = migrated._connection.execute(
+                "SELECT job_id, request_fingerprint FROM job_requests "
+                "WHERE idempotency_key = ?",
+                (job.idempotency_key,),
+            ).fetchone()
+            self.assertEqual(request["job_id"], job.job_id)
+            self.assertEqual(request["request_fingerprint"], job.request_fingerprint)
 
         self.store = SQLiteStore(self.database)
 
@@ -137,7 +162,41 @@ class PersistentSQLiteWorkerTests(unittest.TestCase):
         self.assertEqual(reclaimed.status, JobStatus.RUNNING)
         self.assertEqual(reclaimed.attempt_number, 2)
 
-    def test_m5a_worker_polls_without_claiming_or_running_jobs(self) -> None:
+    def test_resume_requeues_interrupted_job_idempotently(self) -> None:
+        job = self._enqueue()
+        self.store.claim_next_job("worker-one", process_id=321, lease_seconds=1)
+        future = (datetime.now(UTC) + timedelta(seconds=2)).isoformat()
+        self.assertEqual(self.store.reconcile_expired_jobs(now=future), 1)
+        fingerprint = canonical_sha256(
+            {"operation": "resume", "experiment_id": self.experiment_id}
+        )
+
+        resumed, created = self.store.enqueue_job(
+            self.experiment_id,
+            operation="resume",
+            idempotency_key="resume-once",
+            request_fingerprint=fingerprint,
+        )
+        repeated, repeated_created = self.store.enqueue_job(
+            self.experiment_id,
+            operation="resume",
+            idempotency_key="resume-once",
+            request_fingerprint=fingerprint,
+        )
+        self.assertTrue(created)
+        self.assertFalse(repeated_created)
+        self.assertEqual(resumed.job_id, job.job_id)
+        self.assertEqual(repeated.job_id, job.job_id)
+        self.assertEqual(resumed.status, JobStatus.QUEUED)
+        self.assertEqual(resumed.attempt_number, 2)
+
+    def test_cancel_queued_job_is_durable_and_not_resumable_before_run(self) -> None:
+        job = self._enqueue()
+        cancelled = self.store.request_job_cancellation(job.job_id)
+        self.assertEqual(cancelled.status, JobStatus.CANCELLED)
+        self.assertEqual(self.store.latest_job_for_experiment(self.experiment_id), cancelled)
+
+    def test_worker_polls_without_claiming_jobs_until_m5b_execution_is_enabled(self) -> None:
         job = self._enqueue()
         worker = PersistentWorker(self.store, worker_id="idle-worker")
         self.assertEqual(worker.poll_once(), job.job_id)
