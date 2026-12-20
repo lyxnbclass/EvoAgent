@@ -84,4 +84,4 @@ python -m compileall -q evoagent
 - docs/STATUS.md: verified progress and actual command results
 - docs/REFERENCES.md: prior art and attribution
 
-M5a and M5b implement the browser console, API, durable worker, experiment creation, and interactive run controls. M6 and M7 have not started.
+M5a and M5b implement the browser console, API, durable worker, experiment creation, and interactive run controls. On 2026-12-20, M6 Phase B v7 completed the formal three-configuration REAL comparison (Hill Climb, PPC, and PPC+Regularization under the shared Frozen Source Bundle `sha256:a8398d92...`, Evaluation Identity v4, FrozenEvaluationContract v5, and Gate comparison key): 12/12 provider requests succeeded, 15/15 attempts completed, 8,155/30,720 budgeted tokens (26.55%) were consumed (`cost_usd=null`), and 11/11 offline Docker replays passed as consistent; `date-parse-v1` showed a 1.0/1.0 ceiling effect across all three arms (each retained baseline), so no algorithm superiority or performance gain is claimed. M7 has not started. See `docs/STATUS.md` for verified evidence and limitations.

@@ -9,6 +9,7 @@
 - Only allow registered datasets and configured mutation targets; no arbitrary disk paths in requests.
 - `Idempotency-Key` on job-creating POST operations prevents accidental duplicate start/resume from double clicks; store key + request fingerprint transactionally. Same key+same body returns original operation; same key+different body is a conflict.
 - All scores in API include split, success numerator and denominator, measurement status and exact **score-comparability** contract hash. Missing numeric values are `null`.
+- Per-task records may include `tool_call_count` and `model_response_digest` for REAL evaluations. These identify a sanitized provider tool action without storing model source, scorer tests, or credentials; unavailable token/cost values stay `null`.
 - **Never use a whole experiment/run hash as the strategy `comparison_key`.** It would differ solely due to strategy selection, preventing HC/PPC comparisons. The API must expose both `run_manifest_hash` (per-run audit) and `score_comparability_key` (cross-strategy scoring comparison).
 
 ## Endpoints
