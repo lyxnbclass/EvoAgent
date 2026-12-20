@@ -1,9 +1,10 @@
-"""Command-line interface for persisted deterministic DEMO experiments."""
+"""Command-line interface for DEMO runs and explicitly queued REAL evaluations."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
 from collections.abc import Sequence
@@ -13,8 +14,17 @@ from pydantic import ValidationError
 
 from evoagent.core.budgets import RunUsage, UsageBucket, summarize_usage
 from evoagent.core.config import ConfigLoadError, load_config
-from evoagent.core.contracts import EvaluationMode, EvaluationRole, ExperimentDefinition, StrategyId
+from evoagent.core.contracts import (
+    BaselineProtocol,
+    EvaluationMode,
+    EvaluationRole,
+    ExperimentDefinition,
+    StrategyId,
+)
 from evoagent.core.engine import EvolutionEngine, EvolutionEngineError
+from evoagent.core.hashing import canonical_sha256
+from evoagent.evaluation.coding_benchmark import CodingBenchmarkEvaluator
+from evoagent.evaluation.offline_replay import replay_receipt
 from evoagent.fixtures import demo_experiment
 from evoagent.runtime.sandbox import DockerSandbox, SandboxError
 from evoagent.storage.sqlite_store import ExperimentCheckpoint, SQLiteStore, StoreIntegrityError
@@ -56,6 +66,24 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--config", type=Path, required=True)
     run.add_argument("--db", type=Path, default=_DEFAULT_DATABASE)
 
+    queue_real = commands.add_parser(
+        "queue-real",
+        help="verify a local container and enqueue one explicitly opted-in REAL run",
+    )
+    queue_real.add_argument("--config", type=Path, required=True)
+    queue_real.add_argument("--db", type=Path, default=_DEFAULT_DATABASE)
+    queue_real.add_argument(
+        "--allow-real",
+        action="store_true",
+        help="confirm that the queued worker job may make provider calls",
+    )
+
+    preflight_real = commands.add_parser(
+        "preflight-real",
+        help="check REAL credentials, opt-in, and local sandbox without queueing",
+    )
+    preflight_real.add_argument("--config", type=Path, required=True)
+
     resume = commands.add_parser("resume", help="resume an interrupted experiment")
     resume.add_argument("--experiment-id", required=True)
     resume.add_argument("--db", type=Path, default=_DEFAULT_DATABASE)
@@ -66,6 +94,13 @@ def _parser() -> argparse.ArgumentParser:
     show = commands.add_parser("show", help="show candidates, attempts and certified scores")
     show.add_argument("--experiment-id", required=True)
     show.add_argument("--db", type=Path, default=_DEFAULT_DATABASE)
+
+    audit_score = commands.add_parser(
+        "audit-score",
+        help="read-only offline re-score of a saved coding receipt; never calls a Provider",
+    )
+    audit_score.add_argument("--receipt-digest", required=True)
+    audit_score.add_argument("--db", type=Path, default=_DEFAULT_DATABASE)
 
     sandbox_smoke = commands.add_parser(
         "sandbox-smoke",
@@ -82,6 +117,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command in {"demo", "run"}:
             return _create_and_run(args)
+        if args.command == "queue-real":
+            return _queue_real(args)
+        if args.command == "preflight-real":
+            return _preflight_real(args)
         if args.command == "ppc-demo":
             return _create_and_run_config(demo_experiment(StrategyId.PPC), args.db)
         if args.command == "ablation-demo":
@@ -92,6 +131,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _list_experiments(args.db)
         if args.command == "show":
             return _show_experiment(args.db, args.experiment_id)
+        if args.command == "audit-score":
+            return _audit_score(args.db, args.receipt_digest)
         if args.command == "sandbox-smoke":
             return _sandbox_smoke(args.image)
     except (
@@ -116,6 +157,8 @@ def _create_and_run(args: argparse.Namespace) -> int:
 
 
 def _create_and_run_config(config: ExperimentDefinition, database: Path) -> int:
+    if config.evaluation.mode is EvaluationMode.REAL:
+        raise ValueError("REAL runs must be queued with queue-real and executed by the Worker")
     with SQLiteStore(database) as store:
         engine = EvolutionEngine(store)
         # The CLI constructs only validated DEMO experiment definitions.
@@ -123,6 +166,89 @@ def _create_and_run_config(config: ExperimentDefinition, database: Path) -> int:
         print(f"Experiment: {experiment_id}")
         checkpoint = engine.run(experiment_id)
         _print_summary(store, checkpoint.experiment_id)
+    return 0
+
+
+def _queue_real(args: argparse.Namespace) -> int:
+    if not args.allow_real:
+        raise ValueError("queue-real requires the explicit --allow-real flag")
+    config = load_config(args.config)
+    if config.evaluation.mode is not EvaluationMode.REAL:
+        raise ValueError("queue-real accepts only a REAL experiment configuration")
+    if (
+        config.evaluation.baseline_protocol
+        is not BaselineProtocol.MODEL_GENERATED_SHARED_CONTEXT
+    ):
+        raise ValueError("new REAL queueing requires model-generated-shared-context-v2")
+    image_reference = config.evaluation.runtime.container_image
+    if image_reference is None:
+        raise ValueError("REAL config must name a local container image")
+    sandbox = DockerSandbox(
+        image_reference,
+        required_image_id=config.evaluation.runtime.container_image_digest,
+    )
+    report = sandbox.smoke()
+    payload = config.model_dump(mode="python")
+    evaluation = payload["evaluation"]
+    assert isinstance(evaluation, dict)
+    runtime = evaluation["runtime"]
+    assert isinstance(runtime, dict)
+    runtime["container_image_digest"] = report.image_id
+    frozen_config = ExperimentDefinition.model_validate(payload)
+
+    with SQLiteStore(args.db) as store:
+        experiment_id = EvolutionEngine(store).create_experiment(frozen_config)
+        fingerprint = canonical_sha256(
+            {"operation": "run", "experiment_id": experiment_id}
+        )
+        job, _created = store.enqueue_job(
+            experiment_id,
+            operation="run",
+            idempotency_key=f"real-run-{experiment_id}",
+            request_fingerprint=fingerprint,
+        )
+    print(f"Mode: {EvaluationMode.REAL.value} (explicitly queued; provider not called)")
+    print(f"Experiment: {experiment_id}")
+    print(f"Job: {job.job_id} ({job.status.value})")
+    print(f"Pinned container image: {report.image_id}")
+    return 0
+
+
+def _preflight_real(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    if config.evaluation.mode is not EvaluationMode.REAL:
+        raise ValueError("preflight-real accepts only a REAL experiment configuration")
+    if (
+        config.evaluation.baseline_protocol
+        is not BaselineProtocol.MODEL_GENERATED_SHARED_CONTEXT
+    ):
+        raise ValueError("REAL preflight requires model-generated-shared-context-v2")
+    CodingBenchmarkEvaluator.validate_task_fixtures(config.dataset.tasks)
+    if config.evaluation.runtime.container_image is None:
+        raise ValueError("REAL config must name a local container image")
+
+    credential = os.environ.get("EVOAGENT_PROVIDER_API_KEY")
+    credential_configured = credential is not None and bool(credential.strip())
+    real_enabled = os.environ.get("EVOAGENT_ALLOW_REAL") == "1"
+    print(f"Provider API key: {'configured' if credential_configured else 'missing'}")
+    print(f"REAL opt-in: {'enabled' if real_enabled else 'disabled'}")
+    if not credential_configured or not real_enabled:
+        print("Preflight failed; no job was queued and no provider request was made.")
+        return 2
+
+    sandbox = DockerSandbox(
+        config.evaluation.runtime.container_image,
+        required_image_id=config.evaluation.runtime.container_image_digest,
+    )
+    try:
+        report = sandbox.smoke()
+    except SandboxError as exc:
+        print(f"Docker sandbox: unavailable ({type(exc).__name__})")
+        print("Preflight failed; no job was queued and no provider request was made.")
+        return 2
+
+    print(f"Docker sandbox: verified ({report.image_id})")
+    print("Preflight passed; no job was queued and no provider request was made.")
     return 0
 
 
@@ -181,12 +307,22 @@ def _sandbox_smoke(image: str) -> int:
     return 0
 
 
+def _audit_score(database: Path, receipt_digest: str) -> int:
+    result = replay_receipt(database, receipt_digest)
+    print(json.dumps(result.__dict__, indent=2, sort_keys=True))
+    return 0 if result.status == "consistent" else 1
+
+
 def _print_summary(store: SQLiteStore, experiment_id: str) -> None:
     checkpoint = store.get_experiment(experiment_id)
     candidates = store.list_candidates(experiment_id)
     attempts = store.list_attempts(experiment_id)
     certifications = store.list_certifications(experiment_id)
-    usage = summarize_usage(attempts, checkpoint.config)
+    usage = summarize_usage(
+        attempts,
+        checkpoint.config,
+        store.list_provider_requests(experiment_id),
+    )
     print(f"Mode: {EvaluationMode.DEMO.value} (deterministic fixture evaluation)")
     print(f"Experiment: {checkpoint.experiment_id} ({checkpoint.config.name})")
     print(f"State: {checkpoint.state.value}")
@@ -198,6 +334,7 @@ def _print_summary(store: SQLiteStore, experiment_id: str) -> None:
         f"max_tokens={limits.max_tokens}; "
         f"max_wall_seconds={limits.max_wall_seconds}; "
         f"max_attempts={limits.max_attempts}; "
+        f"max_provider_requests={limits.max_provider_requests}; "
         f"max_generations={limits.max_generations}; "
         f"unknown_token_policy={limits.unknown_token_policy.value}; "
         f"unknown_token_reserve={limits.unknown_token_reserve} per missing field"
@@ -317,6 +454,7 @@ def _print_comparison_report(
             f"max_tokens={limits.max_tokens}; "
             f"max_wall_seconds={limits.max_wall_seconds}; "
             f"max_attempts={limits.max_attempts}; "
+            f"max_provider_requests={limits.max_provider_requests}; "
             f"max_generations={limits.max_generations}; "
             f"unknown_token_policy={limits.unknown_token_policy.value}; "
             f"unknown_token_reserve={limits.unknown_token_reserve}"
@@ -328,6 +466,7 @@ def _print_comparison_report(
 def _print_usage(usage: RunUsage, max_tokens: int, max_wall_seconds: int) -> None:
     print(
         f"Budget usage: attempts={usage.attempts}; "
+        f"provider_requests={usage.provider_requests}; "
         f"tokens={usage.tokens_used_for_budget}/{max_tokens}; "
         f"unknown_token_fields={usage.unknown_token_fields}; "
         f"wall_seconds={_format_number(usage.wall_seconds)}/{max_wall_seconds}"
