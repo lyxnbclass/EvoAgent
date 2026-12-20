@@ -24,6 +24,8 @@ TASK_CSV_FIELDS = (
     "input_tokens",
     "output_tokens",
     "cost_usd",
+    "tool_call_count",
+    "model_response_digest",
 )
 
 

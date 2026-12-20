@@ -16,15 +16,23 @@ from typing import cast
 from pydantic import BaseModel, ValidationError
 
 from evoagent.analysis import classify_task_failure
+from evoagent.core.config import build_frozen_evaluation_contract, build_run_manifest
 from evoagent.core.contracts import (
     AttemptStatus,
+    BaselineProtocol,
     CandidateStatus,
     CertifiedEvaluation,
     EvaluationAttempt,
+    EvaluationIdentityManifest,
     EvaluationRole,
     ExperimentDefinition,
     JobStatus,
+    ModelOutputArtifactEvidence,
     PPCOptions,
+    ProviderFailureCategory,
+    ProviderRequestRecord,
+    ProviderRequestStatus,
+    RunManifest,
     StrategyId,
     TaskResult,
     TraceEvent,
@@ -42,15 +50,49 @@ from evoagent.core.engine_contracts import (
     StateEventView,
     TrainLesson,
 )
-from evoagent.core.hashing import canonical_sha256
+from evoagent.core.hashing import (
+    canonical_sha256,
+    run_manifest_hash,
+    score_comparability_key,
+)
+from evoagent.evaluation.coding_tasks import coding_task
+from evoagent.evaluation.receipts import certified_receipt_digest
+from evoagent.evaluation.scorer_identity import (
+    build_scorer_identity,
+    verify_current_evaluation_identity,
+    verify_evaluation_identity_binding,
+)
+from evoagent.storage.model_artifacts import (
+    ModelOutputArtifactStore,
+    model_output_provenance,
+)
+from evoagent.storage.process_supervision import is_process_tree_running
+from evoagent.storage.source_bundle import SourceBundleError, SourceBundleStore
 
 
 class StoreIntegrityError(RuntimeError):
     """Raised when persisted records violate an integrity or immutability invariant."""
 
 
+class EvaluationIdentityIntegrityError(StoreIntegrityError):
+    """A stored frozen identity or its run-manifest binding is corrupt."""
+
+    diagnostic_record = (
+        "evaluation_identity_status=invalid;category=stored_identity_integrity;"
+        "recovery=manual_reconciliation"
+    )
+
+
 class AttemptLimitExceeded(StoreIntegrityError):
     """Raised atomically when an experiment has no evaluation-attempt slots left."""
+
+
+class ProviderRequestLimitExceeded(StoreIntegrityError):
+    """Raised before an external request when its durable budget is exhausted."""
+
+
+class ProviderTokenBudgetExceeded(StoreIntegrityError):
+    """Raised before an external request when its conservative reserve will not fit."""
 
 
 class JobLeaseLostError(StoreIntegrityError):
@@ -80,6 +122,8 @@ class ExperimentCheckpoint:
     last_error: str | None
     created_at: str
     updated_at: str
+    evaluation_identity: EvaluationIdentityManifest | None = None
+    run_manifest: RunManifest | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,7 +176,7 @@ class WorkerHealth:
 class SQLiteStore:
     """Single-process, single-writer SQLite store with immutable score receipts."""
 
-    _SCHEMA_VERSION = 11
+    _SCHEMA_VERSION = 15
 
     def __init__(self, database: str | Path) -> None:
         database_text = str(database)
@@ -158,6 +202,7 @@ class SQLiteStore:
             default=None,
         )
         self._migrate()
+        self._upgrade_evaluation_identity_schema()
 
     def close(self) -> None:
         self._connection.close()
@@ -217,12 +262,28 @@ class SQLiteStore:
             raise StoreIntegrityError("database schema is newer than this EvoAgent version")
         if version == self._SCHEMA_VERSION:
             return
+        if version == 14:
+            return
         if version == 10:
             self._upgrade_job_lease_schema()
+            self._install_model_output_artifact_schema()
+            self._install_provider_request_schema()
             return
         if version == 9:
             self._upgrade_job_request_schema()
             self._upgrade_job_lease_schema()
+            self._install_model_output_artifact_schema()
+            self._install_provider_request_schema()
+            return
+        if version == 11:
+            self._install_model_output_artifact_schema()
+            self._install_provider_request_schema()
+            return
+        if version == 12:
+            self._install_provider_request_schema()
+            return
+        if version == 13:
+            self._install_provider_request_schema()
             return
         if version == 1:
             self._connection.executescript(
@@ -337,6 +398,8 @@ class SQLiteStore:
             version = 8
         if version == 8:
             self._install_job_schema()
+            self._install_model_output_artifact_schema()
+            self._install_provider_request_schema()
             return
         if version != 0:
             raise StoreIntegrityError(f"no migration path for database schema version {version}")
@@ -354,6 +417,9 @@ class SQLiteStore:
                 current_candidate_ids_json TEXT NOT NULL DEFAULT '[]',
                 manifest_hash TEXT NOT NULL,
                 comparability_key TEXT NOT NULL,
+                evaluation_identity_json TEXT,
+                evaluation_identity_digest TEXT,
+                run_manifest_json TEXT,
                 last_error TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -514,6 +580,8 @@ class SQLiteStore:
         self._install_sealed_assessment_schema()
         self._install_ppc_schema()
         self._install_job_schema()
+        self._install_model_output_artifact_schema()
+        self._install_provider_request_schema()
 
     def _install_job_schema(self) -> None:
         self._connection.executescript(
@@ -589,6 +657,298 @@ class SQLiteStore:
             COMMIT;
             """
         )
+
+    def _install_model_output_artifact_schema(self) -> None:
+        """Add artifact indexes without rewriting existing experiment evidence."""
+        self._connection.executescript(
+            """
+            BEGIN IMMEDIATE;
+            CREATE TABLE IF NOT EXISTS model_output_artifacts (
+                evidence_id TEXT PRIMARY KEY,
+                artifact_id TEXT NOT NULL,
+                artifact_sha256 TEXT NOT NULL,
+                byte_length INTEGER NOT NULL CHECK(byte_length BETWEEN 1 AND 100000),
+                storage_path TEXT NOT NULL,
+                experiment_id TEXT NOT NULL REFERENCES experiments(experiment_id),
+                candidate_id TEXT NOT NULL REFERENCES candidates(candidate_id),
+                attempt_id TEXT NOT NULL REFERENCES evaluation_attempts(attempt_id),
+                task_id TEXT NOT NULL,
+                role TEXT NOT NULL CHECK(role IN ('train', 'gate')),
+                task_content_digest TEXT NOT NULL,
+                provenance_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE(attempt_id, task_id)
+            );
+            CREATE INDEX IF NOT EXISTS model_output_artifacts_by_digest
+                ON model_output_artifacts(artifact_sha256);
+            CREATE INDEX IF NOT EXISTS model_output_artifacts_by_candidate
+                ON model_output_artifacts(experiment_id, candidate_id, role);
+            CREATE TRIGGER IF NOT EXISTS model_output_artifacts_insert_guard
+            BEFORE INSERT ON model_output_artifacts
+            WHEN NOT EXISTS (
+                SELECT 1 FROM evaluation_attempts a
+                JOIN candidates c ON c.candidate_id = a.candidate_id
+                WHERE a.attempt_id = NEW.attempt_id
+                  AND a.experiment_id = NEW.experiment_id
+                  AND a.candidate_id = NEW.candidate_id
+                  AND a.role = NEW.role
+                  AND c.experiment_id = NEW.experiment_id
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'model output evidence must match its candidate attempt');
+            END;
+            CREATE TRIGGER IF NOT EXISTS model_output_artifacts_no_update
+            BEFORE UPDATE ON model_output_artifacts
+            BEGIN
+                SELECT RAISE(ABORT, 'model output artifact evidence is immutable');
+            END;
+            CREATE TRIGGER IF NOT EXISTS model_output_artifacts_no_delete
+            BEFORE DELETE ON model_output_artifacts
+            BEGIN
+                SELECT RAISE(ABORT, 'model output artifact evidence is immutable');
+            END;
+            CREATE TABLE IF NOT EXISTS certified_output_artifacts (
+                evaluation_key TEXT NOT NULL REFERENCES certified_evaluations(evaluation_key),
+                evidence_id TEXT NOT NULL REFERENCES model_output_artifacts(evidence_id),
+                receipt_digest TEXT NOT NULL,
+                artifact_id TEXT NOT NULL,
+                artifact_sha256 TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                attempt_id TEXT NOT NULL REFERENCES evaluation_attempts(attempt_id),
+                PRIMARY KEY(evaluation_key, task_id)
+            );
+            CREATE TRIGGER IF NOT EXISTS certified_output_artifacts_insert_guard
+            BEFORE INSERT ON certified_output_artifacts
+            WHEN NOT EXISTS (
+                SELECT 1
+                FROM certified_evaluations c
+                JOIN model_output_artifacts a ON a.evidence_id = NEW.evidence_id
+                WHERE c.evaluation_key = NEW.evaluation_key
+                  AND c.receipt_digest = NEW.receipt_digest
+                  AND c.source_attempt_id = NEW.attempt_id
+                  AND c.experiment_id = a.experiment_id
+                  AND c.candidate_id = a.candidate_id
+                  AND c.role = a.role
+                  AND a.artifact_id = NEW.artifact_id
+                  AND a.artifact_sha256 = NEW.artifact_sha256
+                  AND a.task_id = NEW.task_id
+                  AND a.attempt_id = NEW.attempt_id
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'certified output link must match its receipt and evidence');
+            END;
+            CREATE TRIGGER IF NOT EXISTS certified_output_artifacts_no_update
+            BEFORE UPDATE ON certified_output_artifacts
+            BEGIN
+                SELECT RAISE(ABORT, 'certified output artifact links are immutable');
+            END;
+            CREATE TRIGGER IF NOT EXISTS certified_output_artifacts_no_delete
+            BEFORE DELETE ON certified_output_artifacts
+            BEGIN
+                SELECT RAISE(ABORT, 'certified output artifact links are immutable');
+            END;
+            PRAGMA user_version = 12;
+            COMMIT;
+            """
+        )
+
+    def _install_provider_request_schema(self) -> None:
+        """Add a durable, secret-free ledger for potentially billable requests."""
+        self._connection.executescript(
+            """
+            BEGIN IMMEDIATE;
+            CREATE TABLE IF NOT EXISTS provider_requests (
+                request_id TEXT PRIMARY KEY,
+                experiment_id TEXT NOT NULL REFERENCES experiments(experiment_id),
+                candidate_id TEXT NOT NULL REFERENCES candidates(candidate_id),
+                attempt_id TEXT NOT NULL REFERENCES evaluation_attempts(attempt_id),
+                task_id TEXT NOT NULL,
+                role TEXT NOT NULL CHECK(role IN ('train', 'gate')),
+                status TEXT NOT NULL CHECK(status IN ('reserved', 'succeeded', 'failed')),
+                input_tokens INTEGER CHECK(input_tokens IS NULL OR input_tokens >= 0),
+                output_tokens INTEGER CHECK(output_tokens IS NULL OR output_tokens >= 0),
+                failure_category TEXT CHECK(failure_category IS NULL OR failure_category IN (
+                    'missing_key', 'http_error', 'connection_error', 'timeout',
+                    'invalid_response'
+                )),
+                http_status INTEGER CHECK(http_status IS NULL OR http_status BETWEEN 100 AND 599),
+                created_at TEXT NOT NULL,
+                finished_at TEXT,
+                UNIQUE(attempt_id, task_id),
+                CHECK((status = 'reserved' AND finished_at IS NULL) OR
+                    (status IN ('succeeded', 'failed') AND finished_at IS NOT NULL))
+            );
+            CREATE INDEX IF NOT EXISTS provider_requests_by_experiment_role
+                ON provider_requests(experiment_id, role, created_at, request_id);
+            CREATE TRIGGER IF NOT EXISTS provider_request_insert_guard
+            BEFORE INSERT ON provider_requests
+            WHEN NOT EXISTS (
+                SELECT 1 FROM evaluation_attempts a
+                JOIN candidates c ON c.candidate_id = a.candidate_id
+                WHERE a.attempt_id = NEW.attempt_id
+                  AND a.experiment_id = NEW.experiment_id
+                  AND a.candidate_id = NEW.candidate_id
+                  AND a.role = NEW.role
+                  AND a.status = 'running'
+                  AND c.experiment_id = NEW.experiment_id
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'provider request must belong to a running attempt');
+            END;
+            CREATE TRIGGER IF NOT EXISTS provider_request_identity_immutable
+            BEFORE UPDATE OF request_id, experiment_id, candidate_id, attempt_id,
+                task_id, role, created_at ON provider_requests
+            BEGIN
+                SELECT RAISE(ABORT, 'provider request identity is immutable');
+            END;
+            CREATE TRIGGER IF NOT EXISTS provider_request_status_transition_guard
+            BEFORE UPDATE ON provider_requests
+            WHEN OLD.status != 'reserved'
+              OR NEW.status NOT IN ('succeeded', 'failed')
+              OR NEW.finished_at IS NULL
+            BEGIN
+                SELECT RAISE(ABORT, 'provider request may settle only once');
+            END;
+            CREATE TRIGGER IF NOT EXISTS provider_request_no_delete
+            BEFORE DELETE ON provider_requests
+            BEGIN
+                SELECT RAISE(ABORT, 'provider request accounting is append-only');
+            END;
+            PRAGMA user_version = 13;
+            COMMIT;
+            """
+        )
+        self._upgrade_provider_request_ledger()
+
+    def _upgrade_provider_request_ledger(self) -> None:
+        """Add conservative request reservations and crash-uncertainty evidence."""
+        columns = {
+            str(row["name"])
+            for row in self._connection.execute("PRAGMA table_info(provider_requests)")
+        }
+        had_dispatch_column = "dispatched_at" in columns
+        with self._transaction():
+            additions = (
+                (
+                    "input_token_reserve",
+                    "INTEGER CHECK(input_token_reserve IS NULL OR input_token_reserve >= 0)",
+                ),
+                (
+                    "output_token_limit",
+                    "INTEGER CHECK(output_token_limit IS NULL OR output_token_limit >= 0)",
+                ),
+                ("dispatched_at", "TEXT"),
+                ("outcome_unknown", "INTEGER NOT NULL DEFAULT 0 CHECK(outcome_unknown IN (0, 1))"),
+            )
+            for name, definition in additions:
+                if name not in columns:
+                    self._connection.execute(
+                        f"ALTER TABLE provider_requests ADD COLUMN {name} {definition}"
+                    )
+            self._connection.execute(
+                "DROP TRIGGER IF EXISTS provider_request_identity_immutable"
+            )
+            self._connection.execute(
+                "DROP TRIGGER IF EXISTS provider_request_status_transition_guard"
+            )
+            if not had_dispatch_column:
+                self._connection.execute(
+                    "UPDATE provider_requests SET dispatched_at = created_at "
+                    "WHERE status IN ('succeeded', 'failed')"
+                )
+                # Legacy reserved rows cannot prove whether HTTP was already sent.
+                self._connection.execute(
+                    "UPDATE provider_requests SET dispatched_at = created_at, "
+                    "outcome_unknown = 1 WHERE status = 'reserved'"
+                )
+            self._connection.execute(
+                """
+                CREATE TRIGGER provider_request_identity_immutable
+                BEFORE UPDATE OF request_id, experiment_id, candidate_id, attempt_id,
+                    task_id, role, created_at, input_token_reserve, output_token_limit
+                ON provider_requests
+                BEGIN
+                    SELECT RAISE(ABORT, 'provider request identity is immutable');
+                END
+                """
+            )
+            self._connection.execute(
+                """
+                CREATE TRIGGER provider_request_status_transition_guard
+                BEFORE UPDATE ON provider_requests
+                WHEN NOT (
+                    (
+                        OLD.status = 'reserved' AND NEW.status = 'reserved'
+                        AND OLD.dispatched_at IS NULL AND NEW.dispatched_at IS NOT NULL
+                        AND NEW.input_tokens IS OLD.input_tokens
+                        AND NEW.output_tokens IS OLD.output_tokens
+                        AND NEW.failure_category IS OLD.failure_category
+                        AND NEW.http_status IS OLD.http_status
+                        AND NEW.finished_at IS OLD.finished_at
+                        AND NEW.outcome_unknown = OLD.outcome_unknown
+                    )
+                    OR (
+                        OLD.status = 'reserved' AND NEW.status IN ('succeeded', 'failed')
+                        AND NEW.finished_at IS NOT NULL
+                        AND NEW.dispatched_at IS OLD.dispatched_at
+                    )
+                    OR (
+                        OLD.status IN ('succeeded', 'failed') AND NEW.status = OLD.status
+                        AND OLD.outcome_unknown = 0 AND NEW.outcome_unknown = 1
+                        AND NEW.input_tokens IS OLD.input_tokens
+                        AND NEW.output_tokens IS OLD.output_tokens
+                        AND NEW.failure_category IS OLD.failure_category
+                        AND NEW.http_status IS OLD.http_status
+                        AND NEW.created_at IS OLD.created_at
+                        AND NEW.finished_at IS OLD.finished_at
+                        AND NEW.dispatched_at IS OLD.dispatched_at
+                    )
+                )
+                BEGIN
+                    SELECT RAISE(ABORT, 'provider request transition is not permitted');
+                END
+                """
+            )
+            self._connection.execute("PRAGMA user_version = 14")
+
+    def _upgrade_evaluation_identity_schema(self) -> None:
+        """Add nullable v2 evidence columns without backfilling historical rows."""
+        version_row = self._connection.execute("PRAGMA user_version").fetchone()
+        version = int(version_row[0]) if version_row is not None else 0
+        if version == self._SCHEMA_VERSION:
+            return
+        if version != 14:
+            raise StoreIntegrityError(
+                f"evaluation identity migration expected schema 14, found {version}"
+            )
+        columns = {
+            str(row["name"])
+            for row in self._connection.execute("PRAGMA table_info(experiments)")
+        }
+        with self._transaction():
+            for name in (
+                "evaluation_identity_json",
+                "evaluation_identity_digest",
+                "run_manifest_json",
+            ):
+                if name not in columns:
+                    self._connection.execute(
+                        f"ALTER TABLE experiments ADD COLUMN {name} TEXT"
+                    )
+            self._connection.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS experiment_evaluation_identity_immutable
+                BEFORE UPDATE OF evaluation_identity_json, evaluation_identity_digest,
+                    run_manifest_json ON experiments
+                WHEN NEW.evaluation_identity_json IS NOT OLD.evaluation_identity_json
+                    OR NEW.evaluation_identity_digest IS NOT OLD.evaluation_identity_digest
+                    OR NEW.run_manifest_json IS NOT OLD.run_manifest_json
+                BEGIN
+                    SELECT RAISE(ABORT, 'frozen evaluation identity is immutable');
+                END
+                """
+            )
+            self._connection.execute(f"PRAGMA user_version = {self._SCHEMA_VERSION}")
 
     def _upgrade_job_request_schema(self) -> None:
         self._connection.executescript(
@@ -1128,16 +1488,80 @@ class SQLiteStore:
         config: ExperimentDefinition,
         manifest_hash: str,
         comparability_key: str,
+        *,
+        evaluation_identity: EvaluationIdentityManifest | None = None,
+        run_manifest: RunManifest | None = None,
     ) -> str:
+        if config.evaluation.mode.value == "REAL":
+            if (
+                config.evaluation.baseline_protocol
+                is not BaselineProtocol.MODEL_GENERATED_SHARED_CONTEXT
+            ):
+                raise StoreIntegrityError(
+                    "new REAL experiments require model-generated shared-context v2"
+                )
+            if (
+                evaluation_identity is None
+                or run_manifest is None
+                or evaluation_identity.manifest_version
+                != "evoagent-evaluation-identity-v4"
+                or run_manifest.manifest_version != 5
+            ):
+                raise StoreIntegrityError(
+                    "new REAL experiments require a v4 source-bundle identity and run manifest v5"
+                )
+        if (evaluation_identity is None) != (run_manifest is None):
+            raise StoreIntegrityError(
+                "evaluation identity and run manifest must be persisted together"
+            )
+        if evaluation_identity is not None and run_manifest is not None:
+            try:
+                verify_evaluation_identity_binding(config, evaluation_identity)
+            except (ValueError, ValidationError) as exc:
+                raise EvaluationIdentityIntegrityError(
+                    "new experiment evaluation identity does not bind its config"
+                ) from exc
+            if (
+                run_manifest != build_run_manifest(config, evaluation_identity)
+                or run_manifest_hash(run_manifest) != manifest_hash
+                or score_comparability_key(run_manifest.evaluation_contract)
+                != comparability_key
+            ):
+                raise EvaluationIdentityIntegrityError(
+                    "new experiment hashes do not match its frozen identity and manifest"
+                )
+            if evaluation_identity.manifest_version == "evoagent-evaluation-identity-v4":
+                try:
+                    if self.database_path is None:
+                        raise SourceBundleError("source bundle database path is unavailable")
+                    SourceBundleStore.for_database(self.database_path).verify(
+                        digest=str(evaluation_identity.source_bundle_digest),
+                        manifest_digest=str(evaluation_identity.source_manifest_digest),
+                        files=evaluation_identity.files,
+                    )
+                except SourceBundleError as exc:
+                    raise EvaluationIdentityIntegrityError(
+                        "new experiment source bundle is missing or invalid"
+                    ) from exc
         experiment_id = f"experiment-{uuid.uuid4().hex}"
         now = self._now()
         with self._transaction():
+            if (
+                evaluation_identity is not None
+                and evaluation_identity.manifest_version != "evoagent-evaluation-identity-v4"
+            ):
+                verify_current_evaluation_identity(
+                    config,
+                    evaluation_identity,
+                    phase="experiment_create_persistence",
+                )
             self._connection.execute(
                 """
                 INSERT INTO experiments (
                     experiment_id, config_json, state, manifest_hash, comparability_key,
+                    evaluation_identity_json, evaluation_identity_digest, run_manifest_json,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     experiment_id,
@@ -1145,6 +1569,9 @@ class SQLiteStore:
                     EvolutionState.INITIALIZED.value,
                     manifest_hash,
                     comparability_key,
+                    self._dump_json(evaluation_identity) if evaluation_identity else None,
+                    evaluation_identity.digest if evaluation_identity else None,
+                    self._dump_json(run_manifest) if run_manifest else None,
                     now,
                     now,
                 ),
@@ -1167,11 +1594,13 @@ class SQLiteStore:
         ).fetchone()
         if row is None:
             raise KeyError(f"unknown experiment: {experiment_id}")
+        config = ExperimentDefinition.model_validate_json(str(row["config_json"]))
+        evaluation_identity, run_manifest = self._read_frozen_evaluation_evidence(row, config)
         candidate_ids = cast(list[str], json.loads(str(row["current_candidate_ids_json"])))
         resume_value = row["resume_state"]
         return ExperimentCheckpoint(
             experiment_id=str(row["experiment_id"]),
-            config=ExperimentDefinition.model_validate_json(str(row["config_json"])),
+            config=config,
             state=EvolutionState(str(row["state"])),
             resume_state=EvolutionState(str(resume_value)) if resume_value else None,
             current_generation=int(row["current_generation"]),
@@ -1187,7 +1616,85 @@ class SQLiteStore:
             last_error=str(row["last_error"]) if row["last_error"] else None,
             created_at=str(row["created_at"]),
             updated_at=str(row["updated_at"]),
+            evaluation_identity=evaluation_identity,
+            run_manifest=run_manifest,
         )
+
+    def _read_frozen_evaluation_evidence(
+        self,
+        row: sqlite3.Row,
+        config: ExperimentDefinition,
+    ) -> tuple[EvaluationIdentityManifest | None, RunManifest | None]:
+        identity_json = row["evaluation_identity_json"]
+        identity_digest = row["evaluation_identity_digest"]
+        manifest_json = row["run_manifest_json"]
+        if identity_json is None and identity_digest is None and manifest_json is None:
+            return None, None
+        if identity_json is None or identity_digest is None or manifest_json is None:
+            raise EvaluationIdentityIntegrityError(
+                "frozen evaluation evidence is only partially persisted"
+            )
+        try:
+            identity = EvaluationIdentityManifest.model_validate_json(str(identity_json))
+            run_manifest = RunManifest.model_validate_json(str(manifest_json))
+            verify_evaluation_identity_binding(config, identity)
+            expected_manifest = build_run_manifest(config, identity)
+            if (
+                str(identity_digest) != identity.digest
+                or run_manifest != expected_manifest
+                or run_manifest_hash(run_manifest) != str(row["manifest_hash"])
+                or score_comparability_key(run_manifest.evaluation_contract)
+                != str(row["comparability_key"])
+            ):
+                raise ValueError("frozen experiment hashes do not match persisted evidence")
+        except (ValidationError, ValueError, TypeError) as exc:
+            raise EvaluationIdentityIntegrityError(
+                "frozen evaluation identity or run manifest failed integrity validation"
+            ) from exc
+        return identity, run_manifest
+
+    def _preflight_real_execution_identity(
+        self,
+        checkpoint: ExperimentCheckpoint,
+        *,
+        phase: str,
+        require_active_bundle: bool,
+    ) -> None:
+        """Validate a REAL job's frozen package before enqueue or state recovery."""
+        if checkpoint.config.evaluation.mode.value != "REAL":
+            return
+        identity = checkpoint.evaluation_identity
+        if (
+            checkpoint.config.evaluation.baseline_protocol
+            is not BaselineProtocol.MODEL_GENERATED_SHARED_CONTEXT
+            or identity is None
+            or identity.manifest_version != "evoagent-evaluation-identity-v4"
+            or checkpoint.run_manifest is None
+            or checkpoint.run_manifest.manifest_version != 5
+        ):
+            raise EvaluationIdentityIntegrityError(
+                "unsupported REAL source bundle cannot be enqueued or recovered"
+            )
+        if self.database_path is None:
+            raise EvaluationIdentityIntegrityError(
+                "REAL source bundle requires a file-backed database"
+            )
+        try:
+            SourceBundleStore.for_database(self.database_path).verify(
+                digest=str(identity.source_bundle_digest),
+                manifest_digest=str(identity.source_manifest_digest),
+                files=identity.files,
+            )
+        except SourceBundleError as exc:
+            raise EvaluationIdentityIntegrityError(
+                "REAL source bundle is missing or invalid before execution state change"
+            ) from exc
+        if require_active_bundle:
+            verify_current_evaluation_identity(
+                checkpoint.config,
+                identity,
+                phase=phase,
+            )
 
     def list_experiments(self) -> tuple[ExperimentCheckpoint, ...]:
         rows = self._connection.execute(
@@ -1210,6 +1717,24 @@ class SQLiteStore:
             raise ValueError("idempotency_key must contain 1 to 128 characters")
         if not request_fingerprint.startswith("sha256:") or len(request_fingerprint) != 71:
             raise ValueError("request_fingerprint must be a SHA-256 digest")
+        checkpoint = self.get_experiment(experiment_id)
+        if checkpoint.config.evaluation.mode.value == "REAL" and (
+            checkpoint.config.evaluation.baseline_protocol
+            is not BaselineProtocol.MODEL_GENERATED_SHARED_CONTEXT
+            or checkpoint.evaluation_identity is None
+            or checkpoint.run_manifest is None
+            or checkpoint.evaluation_identity.manifest_version
+            != "evoagent-evaluation-identity-v4"
+            or checkpoint.run_manifest.manifest_version != 5
+        ):
+            raise StoreIntegrityError(
+                "REAL experiments without a supported frozen source bundle are read-only"
+            )
+        self._preflight_real_execution_identity(
+            checkpoint,
+            phase="sqlite_enqueue_preflight",
+            require_active_bundle=False,
+        )
         with self._transaction():
             experiment = self._connection.execute(
                 "SELECT experiment_id, state FROM experiments WHERE experiment_id = ?",
@@ -1348,6 +1873,18 @@ class SQLiteStore:
             raise KeyError(f"unknown job: {job_id}")
         return self._job_from_row(row)
 
+    def worker_process_id_for_job(self, job_id: str) -> int | None:
+        """Read the recorded owner PID before recovering a possibly live lease."""
+        row = self._connection.execute(
+            "SELECT w.process_id FROM jobs j "
+            "LEFT JOIN worker_instances w ON w.worker_id = j.worker_id "
+            "WHERE j.job_id = ?",
+            (job_id,),
+        ).fetchone()
+        if row is None or row["process_id"] is None:
+            return None
+        return int(row["process_id"])
+
     def latest_job_for_experiment(self, experiment_id: str) -> StoredJob | None:
         row = self._connection.execute(
             "SELECT * FROM jobs WHERE experiment_id = ? "
@@ -1365,11 +1902,27 @@ class SQLiteStore:
         ).fetchone()
         return self._job_from_row(row) if row is not None else None
 
-    def peek_next_job(self) -> StoredJob | None:
+    def peek_next_job(self, *, include_expired_running: bool = False) -> StoredJob | None:
         """Read the next durable operation without claiming it for execution."""
+        if include_expired_running:
+            row = self._connection.execute(
+                "SELECT * FROM jobs WHERE status IN ('queued', 'interrupted') "
+                "OR (status IN ('running', 'cancel_requested') AND lease_expires_at <= ?) "
+                "ORDER BY created_at, job_id LIMIT 1",
+                (self._now(),),
+            ).fetchone()
+        else:
+            row = self._connection.execute(
+                "SELECT * FROM jobs WHERE status IN ('queued', 'interrupted') "
+                "ORDER BY created_at, job_id LIMIT 1"
+            ).fetchone()
+        return self._job_from_row(row) if row is not None else None
+
+    def peek_job(self, job_id: str) -> StoredJob | None:
+        """Read one durable operation without changing its lease or status."""
         row = self._connection.execute(
-            "SELECT * FROM jobs WHERE status IN ('queued', 'interrupted') "
-            "ORDER BY created_at, job_id LIMIT 1"
+            "SELECT * FROM jobs WHERE job_id = ?",
+            (job_id,),
         ).fetchone()
         return self._job_from_row(row) if row is not None else None
 
@@ -1379,16 +1932,27 @@ class SQLiteStore:
         *,
         process_id: int,
         lease_seconds: int = 30,
+        job_id: str | None = None,
     ) -> StoredJob | None:
         """Atomically lease one queued or reconciled operation to a worker."""
         if not worker_id or len(worker_id) > 96:
             raise ValueError("worker_id must contain 1 to 96 characters")
         if process_id < 1 or lease_seconds < 1:
             raise ValueError("process_id and lease_seconds must be positive")
+        candidate = self.peek_job(job_id) if job_id is not None else self.peek_next_job()
+        if candidate is None:
+            return None
+        candidate_checkpoint = self.get_experiment(candidate.experiment_id)
         now = self._now()
         lease_expiry = (datetime.fromisoformat(now) + timedelta(seconds=lease_seconds)).isoformat()
         lease_token = uuid.uuid4().hex
-        self.reconcile_expired_jobs(now=now)
+        experiment_id = candidate.experiment_id
+        self._preflight_real_execution_identity(
+            candidate_checkpoint,
+            phase="sqlite_job_claim_preflight",
+            require_active_bundle=True,
+        )
+        self.reconcile_expired_jobs(now=now, experiment_id=experiment_id)
         with self._transaction():
             self._connection.execute(
                 """
@@ -1404,7 +1968,10 @@ class SQLiteStore:
             row = self._connection.execute(
                 "SELECT job_id, status FROM jobs "
                 "WHERE status IN ('queued', 'interrupted') "
-                "ORDER BY created_at, job_id LIMIT 1"
+                "AND experiment_id = ? "
+                + ("AND job_id = ? " if job_id is not None else "")
+                + "ORDER BY created_at, job_id LIMIT 1",
+                (experiment_id, job_id) if job_id is not None else (experiment_id,),
             ).fetchone()
             if row is None:
                 self._connection.execute(
@@ -1590,28 +2157,83 @@ class SQLiteStore:
             raise StoreIntegrityError("cancelled durable job disappeared")
         return self._job_from_row(updated)
 
-    def reconcile_expired_jobs(self, *, now: str | None = None) -> int:
+    def reconcile_expired_jobs(
+        self,
+        *,
+        now: str | None = None,
+        experiment_id: str | None = None,
+    ) -> int:
         current_time = now or self._now()
+        experiment_filter = " AND experiment_id = ?" if experiment_id is not None else ""
+        parameters: tuple[object, ...] = (
+            (current_time, current_time, experiment_id)
+            if experiment_id is not None
+            else (current_time, current_time)
+        )
         with self._transaction():
+            expired_filter = " AND experiment_id = ?" if experiment_id is not None else ""
+            expired_parameters: tuple[object, ...] = (
+                (current_time, experiment_id)
+                if experiment_id is not None
+                else (current_time,)
+            )
+            affected = self._connection.execute(
+                "SELECT DISTINCT experiment_id FROM jobs "
+                "WHERE status IN ('running', 'cancel_requested') "
+                "AND lease_expires_at <= ?"
+                + expired_filter,
+                expired_parameters,
+            ).fetchall()
+            for row in affected:
+                experiment_id_value = str(row["experiment_id"])
+                checkpoint = self.get_experiment(experiment_id_value)
+                self._preflight_real_execution_identity(
+                    checkpoint,
+                    phase="sqlite_expired_job_recovery_preflight",
+                    require_active_bundle=True,
+                )
+                if checkpoint.config.evaluation.mode.value == "REAL":
+                    expired_jobs = self._connection.execute(
+                        "SELECT job_id, worker_id FROM jobs "
+                        "WHERE experiment_id = ? "
+                        "AND status IN ('running', 'cancel_requested') "
+                        "AND lease_expires_at <= ?",
+                        (experiment_id_value, current_time),
+                    ).fetchall()
+                    for expired_job in expired_jobs:
+                        process_id = self.worker_process_id_for_job(
+                            str(expired_job["job_id"])
+                        )
+                        if process_id is not None and is_process_tree_running(process_id):
+                            raise StoreIntegrityError(
+                                "expired Worker process tree is still active; recovery is blocked"
+                            )
             interrupted = self._connection.execute(
-                """
+                f"""
                 UPDATE jobs SET status = 'interrupted', worker_id = NULL,
                     lease_token = NULL, lease_expires_at = NULL,
                     error = 'worker lease expired', updated_at = ?
                 WHERE status = 'running'
                   AND lease_expires_at <= ?
+                  {experiment_filter}
                 """,
-                (current_time, current_time),
+                parameters,
+            )
+            cancelled_parameters: tuple[object, ...] = (
+                (current_time, current_time, current_time, experiment_id)
+                if experiment_id is not None
+                else (current_time, current_time, current_time)
             )
             cancelled = self._connection.execute(
-                """
+                f"""
                 UPDATE jobs SET status = 'cancelled', worker_id = NULL,
                     lease_token = NULL, lease_expires_at = NULL,
                     error = 'cancellation completed after worker exit',
                     finished_at = ?, updated_at = ?
                 WHERE status = 'cancel_requested' AND lease_expires_at <= ?
+                  {experiment_filter}
                 """,
-                (current_time, current_time, current_time),
+                cancelled_parameters,
             )
         return interrupted.rowcount + cancelled.rowcount
 
@@ -2315,7 +2937,7 @@ class SQLiteStore:
         now = self._now()
         with self._transaction():
             experiment = self._connection.execute(
-                "SELECT config_json, state FROM experiments WHERE experiment_id = ?",
+                "SELECT * FROM experiments WHERE experiment_id = ?",
                 (experiment_id,),
             ).fetchone()
             if experiment is None:
@@ -2334,6 +2956,17 @@ class SQLiteStore:
             if candidate is None or str(candidate["experiment_id"]) != experiment_id:
                 raise StoreIntegrityError("evaluation candidate must belong to its experiment")
             config = ExperimentDefinition.model_validate_json(str(experiment["config_json"]))
+            identity, _manifest = self._read_frozen_evaluation_evidence(experiment, config)
+            if config.evaluation.mode.value == "REAL":
+                if identity is None:
+                    raise EvaluationIdentityIntegrityError(
+                        "REAL attempt has no frozen evaluation identity"
+                    )
+                verify_current_evaluation_identity(
+                    config,
+                    identity,
+                    phase=f"attempt_{role.value}_reservation",
+                )
             attempt_count = self._connection.execute(
                 "SELECT COUNT(*) FROM evaluation_attempts WHERE experiment_id = ?",
                 (experiment_id,),
@@ -2401,6 +3034,51 @@ class SQLiteStore:
                 return self._attempt_from_row(row, stored_results)
             if current_status is not AttemptStatus.RUNNING:
                 raise StoreIntegrityError("only a running attempt can be completed")
+            experiment = self._connection.execute(
+                "SELECT * FROM experiments WHERE experiment_id = ?",
+                (str(row["experiment_id"]),),
+            ).fetchone()
+            if experiment is None:
+                raise StoreIntegrityError("attempt has no frozen experiment")
+            config = ExperimentDefinition.model_validate_json(str(experiment["config_json"]))
+            identity, _manifest = self._read_frozen_evaluation_evidence(experiment, config)
+            if config.evaluation.mode.value == "REAL":
+                if identity is None:
+                    raise EvaluationIdentityIntegrityError(
+                        "REAL attempt completion has no frozen evaluation identity"
+                    )
+                verify_current_evaluation_identity(
+                    config,
+                    identity,
+                    phase="attempt_completion_persistence",
+                )
+            self._validate_provider_request_results(row, results)
+            artifact_evidence = self._model_output_evidence_for_attempt(row, results)
+            for evidence in artifact_evidence:
+                self._connection.execute(
+                    """
+                    INSERT INTO model_output_artifacts (
+                        evidence_id, artifact_id, artifact_sha256, byte_length, storage_path,
+                        experiment_id, candidate_id, attempt_id, task_id, role,
+                        task_content_digest, provenance_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        evidence.evidence_id,
+                        evidence.artifact_id,
+                        evidence.artifact_sha256,
+                        evidence.byte_length,
+                        evidence.storage_path,
+                        evidence.experiment_id,
+                        evidence.candidate_id,
+                        evidence.attempt_id,
+                        evidence.task_id,
+                        evidence.role.value,
+                        evidence.task_content_digest,
+                        self._dump_json(evidence.provenance_json),
+                        self._now(),
+                    ),
+                )
             finished_at = self._now()
             cursor = self._connection.execute(
                 """
@@ -2425,6 +3103,248 @@ class SQLiteStore:
         if completed_row is None:
             raise StoreIntegrityError("completed evaluation attempt disappeared")
         return self._attempt_from_row(completed_row, results)
+
+    def _validate_provider_request_results(
+        self,
+        attempt_row: sqlite3.Row,
+        results: tuple[TaskResult, ...],
+    ) -> None:
+        """Bind REAL task results to their durable request and artifact origins."""
+        experiment_id = str(attempt_row["experiment_id"])
+        candidate_id = str(attempt_row["candidate_id"])
+        attempt_id = str(attempt_row["attempt_id"])
+        role = EvaluationRole(str(attempt_row["role"]))
+        config_row = self._connection.execute(
+            "SELECT config_json FROM experiments WHERE experiment_id = ?",
+            (experiment_id,),
+        ).fetchone()
+        candidate_row = self._connection.execute(
+            "SELECT generation FROM candidates WHERE candidate_id = ?",
+            (candidate_id,),
+        ).fetchone()
+        if config_row is None or candidate_row is None:
+            raise StoreIntegrityError("attempt has no frozen experiment or candidate")
+        config = ExperimentDefinition.model_validate_json(str(config_row["config_json"]))
+        if config.evaluation.mode.value != "REAL":
+            if any(result.tool_call_count or result.code_artifact_id for result in results):
+                raise StoreIntegrityError("DEMO results cannot contain model request artifacts")
+            return
+
+        request_rows = self._connection.execute(
+            "SELECT task_id, status, input_tokens, output_tokens FROM provider_requests "
+            "WHERE attempt_id = ? ORDER BY task_id",
+            (attempt_id,),
+        ).fetchall()
+        requests_by_task = {str(row["task_id"]): row for row in request_rows}
+        if len(requests_by_task) != len(request_rows):
+            raise StoreIntegrityError("an attempt cannot contain duplicate task requests")
+        if any(str(row["status"]) == ProviderRequestStatus.RESERVED.value for row in request_rows):
+            raise StoreIntegrityError("an attempt cannot complete with unsettled provider requests")
+
+        generation = int(candidate_row["generation"])
+        baseline_protocol = config.evaluation.baseline_protocol
+        model_baseline = baseline_protocol.is_model_generated and generation == 0
+        source_attempt_results: dict[str, TaskResult] = {}
+        if model_baseline and role is EvaluationRole.GATE:
+            source_attempt_results = self._baseline_train_artifact_results(
+                experiment_id,
+                candidate_id,
+                config,
+            )
+
+        for result in results:
+            request = requests_by_task.get(result.task_id)
+            if result.tool_call_count == 1:
+                if (
+                    request is None
+                    or str(request["status"]) != ProviderRequestStatus.SUCCEEDED.value
+                ):
+                    raise StoreIntegrityError(
+                        "model task result has no successful provider request"
+                    )
+                if (
+                    result.input_tokens != request["input_tokens"]
+                    or result.output_tokens != request["output_tokens"]
+                ):
+                    raise StoreIntegrityError(
+                        "task token usage does not match its provider request"
+                    )
+            elif result.tool_call_count != 0 or request is not None:
+                raise StoreIntegrityError("provider request count does not match its task result")
+
+            requires_model_output = generation > 0 or model_baseline
+            if requires_model_output:
+                if result.code_artifact_status != "stored_and_verified":
+                    raise StoreIntegrityError("REAL model output requires a verified artifact")
+                if generation > 0 or role is EvaluationRole.TRAIN:
+                    if (
+                        result.tool_call_count != 1
+                        or result.code_artifact_origin_attempt_id != attempt_id
+                        or result.code_artifact_origin_task_id != result.task_id
+                    ):
+                        raise StoreIntegrityError(
+                            "generated artifact origin does not match its call"
+                        )
+                else:
+                    source = source_attempt_results.get(result.code_artifact_origin_task_id or "")
+                    if (
+                        result.tool_call_count != 0
+                        or result.code_artifact_origin_attempt_id is None
+                        or source is None
+                    or result.code_artifact_origin_attempt_id
+                    != source.code_artifact_origin_attempt_id
+                        or source.code_artifact_sha256 != result.code_artifact_sha256
+                        or source.code_artifact_id != result.code_artifact_id
+                        or source.code_artifact_size_bytes != result.code_artifact_size_bytes
+                        or coding_task(source.task_id).logical_task_id
+                        != coding_task(result.task_id).logical_task_id
+                    ):
+                        raise StoreIntegrityError("Gate baseline artifact is not the Train output")
+            elif result.code_artifact_status is not None:
+                raise StoreIntegrityError("reference baseline cannot carry model output artifacts")
+
+    def _baseline_train_artifact_results(
+        self,
+        experiment_id: str,
+        candidate_id: str,
+        config: ExperimentDefinition,
+    ) -> dict[str, TaskResult]:
+        row = self._connection.execute(
+            """
+            SELECT a.task_results_json
+            FROM certified_evaluations c
+            JOIN evaluation_attempts a ON a.attempt_id = c.source_attempt_id
+            WHERE c.experiment_id = ? AND c.candidate_id = ? AND c.role = 'train'
+              AND a.role = 'train' AND a.status = 'completed'
+            """,
+            (experiment_id, candidate_id),
+        ).fetchone()
+        if row is None or row["task_results_json"] is None:
+            raise StoreIntegrityError("model baseline Gate requires a certified Train artifact")
+        try:
+            raw_results = cast(list[dict[str, object]], json.loads(str(row["task_results_json"])))
+            results = tuple(TaskResult.model_validate(item) for item in raw_results)
+        except (ValidationError, ValueError, TypeError, json.JSONDecodeError):
+            raise StoreIntegrityError("model baseline Train artifact record is invalid") from None
+        by_task = {result.task_id: result for result in results}
+        train_task_ids = {
+            task.task_id
+            for task in config.dataset.tasks
+            if task.role is EvaluationRole.TRAIN
+        }
+        if (
+            len(by_task) != len(results)
+            or set(by_task) != train_task_ids
+            or any(result.code_artifact_status != "stored_and_verified" for result in results)
+        ):
+            raise StoreIntegrityError("model baseline Train certification has incomplete artifacts")
+        return by_task
+
+    def _model_output_evidence_for_attempt(
+        self,
+        attempt_row: sqlite3.Row,
+        results: tuple[TaskResult, ...],
+    ) -> tuple[ModelOutputArtifactEvidence, ...]:
+        experiment_id = str(attempt_row["experiment_id"])
+        candidate_id = str(attempt_row["candidate_id"])
+        attempt_id = str(attempt_row["attempt_id"])
+        experiment_row = self._connection.execute(
+            "SELECT * FROM experiments WHERE experiment_id = ?",
+            (experiment_id,),
+        ).fetchone()
+        candidate_row = self._connection.execute(
+            "SELECT generation, tree_digest FROM candidates WHERE candidate_id = ?",
+            (candidate_id,),
+        ).fetchone()
+        if experiment_row is None or candidate_row is None:
+            raise StoreIntegrityError("artifact evidence has no frozen experiment or candidate")
+        config = ExperimentDefinition.model_validate_json(str(experiment_row["config_json"]))
+        evaluation_identity, _run_manifest = self._read_frozen_evaluation_evidence(
+            experiment_row,
+            config,
+        )
+        expected_task_ids = tuple(
+            task.task_id
+            for task in config.dataset.tasks
+            if task.role.value == str(attempt_row["role"])
+        )
+        result_task_ids = tuple(result.task_id for result in results)
+        if config.evaluation.mode.value == "REAL" and result_task_ids != expected_task_ids:
+            raise StoreIntegrityError("REAL attempt results do not match the frozen task set")
+        generated_results = tuple(
+            result for result in results if result.code_artifact_status is not None
+        )
+        generation = int(candidate_row["generation"])
+        model_baseline = (
+            config.evaluation.baseline_protocol.is_model_generated and generation == 0
+        )
+        if config.evaluation.mode.value == "REAL" and (generation > 0 or model_baseline):
+            if len(generated_results) != len(results):
+                raise StoreIntegrityError("REAL model results require saved artifacts")
+        elif generated_results:
+            raise StoreIntegrityError("reference baselines cannot record model output artifacts")
+
+        records: list[ModelOutputArtifactEvidence] = []
+        candidate_tree_digest = str(candidate_row["tree_digest"])
+        candidate_git_row = self._connection.execute(
+            "SELECT commit_id FROM candidate_git_snapshots WHERE candidate_id = ?",
+            (candidate_id,),
+        ).fetchone()
+        if generated_results and candidate_git_row is None:
+            raise StoreIntegrityError("model output artifact has no candidate Git snapshot")
+        candidate_commit_id = (
+            str(candidate_git_row["commit_id"]) if candidate_git_row is not None else ""
+        )
+        for result in generated_results:
+            task_fixture = next(
+                (item for item in config.dataset.tasks if item.task_id == result.task_id),
+                None,
+            )
+            if (
+                task_fixture is None
+                or task_fixture.role is not result.role
+                or task_fixture.input_digest != result.task_content_digest
+            ):
+                raise StoreIntegrityError("artifact task digest does not match the frozen dataset")
+            if (
+                result.code_artifact_id is None
+                or result.code_artifact_sha256 is None
+                or result.code_artifact_size_bytes is None
+                or result.task_content_digest is None
+                or result.code_artifact_origin_attempt_id is None
+                or result.code_artifact_origin_task_id is None
+            ):
+                raise StoreIntegrityError("artifact result is missing its immutable identity")
+            provenance = model_output_provenance(
+                config,
+                evaluation_identity=evaluation_identity,
+                task_id=result.task_id,
+                task_digest=result.task_content_digest,
+                candidate_tree_digest=candidate_tree_digest,
+                candidate_generation=generation,
+                candidate_commit_id=candidate_commit_id,
+                artifact_origin_attempt_id=result.code_artifact_origin_attempt_id,
+                artifact_origin_task_id=result.code_artifact_origin_task_id,
+            )
+            records.append(
+                ModelOutputArtifactEvidence(
+                    evidence_id=f"evidence-{uuid.uuid4().hex}",
+                    artifact_id=result.code_artifact_id,
+                    artifact_sha256=result.code_artifact_sha256,
+                    byte_length=result.code_artifact_size_bytes,
+                    storage_path=ModelOutputArtifactStore.storage_path_for_digest(
+                        result.code_artifact_sha256
+                    ),
+                    experiment_id=experiment_id,
+                    candidate_id=candidate_id,
+                    attempt_id=attempt_id,
+                    task_id=result.task_id,
+                    role=result.role,
+                    task_content_digest=result.task_content_digest,
+                    provenance_json=provenance,
+                )
+            )
+        return tuple(records)
 
     def fail_attempt(self, attempt_id: str, error: str) -> None:
         with self._transaction():
@@ -2457,23 +3377,100 @@ class SQLiteStore:
                 raise StoreIntegrityError("evaluation attempt failure lost its running lease")
 
     def recover_running_attempts(self, experiment_id: str) -> int:
+        checkpoint = self.get_experiment(experiment_id)
+        self._preflight_real_execution_identity(
+            checkpoint,
+            phase="attempt_recovery_preflight",
+            require_active_bundle=True,
+        )
         now = self._now()
         with self._transaction():
-            cursor = self._connection.execute(
-                """
-                UPDATE evaluation_attempts
-                SET status = ?, error = ?, finished_at = ?
-                WHERE experiment_id = ? AND status = ?
-                """,
-                (
-                    AttemptStatus.FAILED.value,
-                    "recovered after process interruption; safe retry required",
-                    now,
-                    experiment_id,
-                    AttemptStatus.RUNNING.value,
-                ),
-            )
-        return cursor.rowcount
+            rows = self._connection.execute(
+                "SELECT attempt_id FROM evaluation_attempts "
+                "WHERE experiment_id = ? AND status = ?",
+                (experiment_id, AttemptStatus.RUNNING.value),
+            ).fetchall()
+            for row in rows:
+                attempt_id = str(row["attempt_id"])
+                requests = self._connection.execute(
+                    "SELECT request_id, status, dispatched_at, outcome_unknown "
+                    "FROM provider_requests "
+                    "WHERE attempt_id = ?",
+                    (attempt_id,),
+                ).fetchall()
+                dispatched = [item for item in requests if item["dispatched_at"] is not None]
+                for request in dispatched:
+                    if str(request["status"]) == ProviderRequestStatus.RESERVED.value:
+                        self._connection.execute(
+                            "UPDATE provider_requests SET status = ?, outcome_unknown = 1, "
+                            "finished_at = ? WHERE request_id = ? AND status = ?",
+                            (
+                                ProviderRequestStatus.FAILED.value,
+                                now,
+                                str(request["request_id"]),
+                                ProviderRequestStatus.RESERVED.value,
+                            ),
+                        )
+                for request in requests:
+                    if request["dispatched_at"] is None and str(request["status"]) == (
+                        ProviderRequestStatus.RESERVED.value
+                    ):
+                        self._connection.execute(
+                            "UPDATE provider_requests SET status = ?, finished_at = ? "
+                            "WHERE request_id = ? AND status = ?",
+                            (
+                                ProviderRequestStatus.FAILED.value,
+                                now,
+                                str(request["request_id"]),
+                                ProviderRequestStatus.RESERVED.value,
+                            ),
+                        )
+                has_unknown = any(
+                    str(item["status"]) == ProviderRequestStatus.RESERVED.value
+                    or bool(item["outcome_unknown"])
+                    for item in dispatched
+                )
+                if has_unknown:
+                    diagnostic = (
+                        "provider_request_status=outcome_unknown; safe_resume_blocked"
+                    )
+                elif dispatched:
+                    diagnostic = (
+                        "provider_request_status=dispatch_result_persisted; safe_resume_blocked"
+                    )
+                else:
+                    diagnostic = "attempt_status=interrupted_before_dispatch; safe_retry_required"
+                self._connection.execute(
+                    "UPDATE evaluation_attempts SET status = ?, error = ?, finished_at = ? "
+                    "WHERE attempt_id = ? AND status = ?",
+                    (
+                        AttemptStatus.FAILED.value,
+                        diagnostic,
+                        now,
+                        attempt_id,
+                        AttemptStatus.RUNNING.value,
+                    ),
+                )
+        return len(rows)
+
+    def has_outcome_unknown_provider_requests(self, experiment_id: str) -> bool:
+        row = self._connection.execute(
+            "SELECT 1 FROM provider_requests WHERE experiment_id = ? "
+            "AND outcome_unknown = 1 LIMIT 1",
+            (experiment_id,),
+        ).fetchone()
+        return row is not None
+
+    def has_dispatched_requests_on_failed_attempts(self, experiment_id: str) -> bool:
+        """Block re-evaluation after a stopped attempt already dispatched a request."""
+        row = self._connection.execute(
+            "SELECT 1 FROM provider_requests r "
+            "JOIN evaluation_attempts a ON a.attempt_id = r.attempt_id "
+            "WHERE r.experiment_id = ? AND r.dispatched_at IS NOT NULL "
+            "AND a.status = ? LIMIT 1",
+            (experiment_id, AttemptStatus.FAILED.value),
+        ).fetchone()
+        return row is not None
 
     def latest_completed_attempt(
         self,
@@ -2496,6 +3493,287 @@ class SQLiteStore:
         )
         results = tuple(TaskResult.model_validate(item) for item in raw_results)
         return self._attempt_from_row(row, results)
+
+    def reserve_provider_request(
+        self,
+        experiment_id: str,
+        candidate_id: str,
+        attempt_id: str,
+        task_id: str,
+        role: EvaluationRole,
+        *,
+        input_token_reserve: int | None = None,
+        output_token_limit: int | None = None,
+    ) -> str:
+        """Reserve request and conservative token budgets before any HTTP dispatch."""
+        request_id = f"provider-request-{uuid.uuid4().hex}"
+        with self._transaction():
+            row = self._connection.execute(
+                """
+                SELECT e.*, a.status AS attempt_status, a.experiment_id, a.candidate_id,
+                       a.role, c.generation
+                FROM evaluation_attempts a
+                JOIN experiments e ON e.experiment_id = a.experiment_id
+                JOIN candidates c ON c.candidate_id = a.candidate_id
+                WHERE a.attempt_id = ?
+                """,
+                (attempt_id,),
+            ).fetchone()
+            if (
+                row is None
+                or str(row["experiment_id"]) != experiment_id
+                or str(row["candidate_id"]) != candidate_id
+                or str(row["role"]) != role.value
+                or str(row["attempt_status"]) != AttemptStatus.RUNNING.value
+            ):
+                raise StoreIntegrityError("provider request has no matching running attempt")
+            config = ExperimentDefinition.model_validate_json(str(row["config_json"]))
+            if (
+                config.evaluation.mode.value != "REAL"
+                or not config.evaluation.baseline_protocol.is_model_generated
+                or role is EvaluationRole.SEALED
+            ):
+                raise StoreIntegrityError("provider request is outside the frozen REAL protocol")
+            identity, _manifest = self._read_frozen_evaluation_evidence(row, config)
+            if identity is None:
+                raise EvaluationIdentityIntegrityError(
+                    "provider request has no frozen evaluation identity"
+                )
+            verify_current_evaluation_identity(
+                config,
+                identity,
+                phase="provider_request_reservation",
+            )
+            task = next(
+                (
+                    item
+                    for item in config.dataset.tasks
+                    if item.task_id == task_id and item.role is role
+                ),
+                None,
+            )
+            if task is None:
+                raise StoreIntegrityError("provider request task is not in its frozen role split")
+            if input_token_reserve is None:
+                input_token_reserve = config.budgets.unknown_token_reserve
+            if output_token_limit is None:
+                output_token_limit = config.evaluation.model.settings.max_output_tokens
+            if (
+                type(input_token_reserve) is not int
+                or input_token_reserve < 0
+                or type(output_token_limit) is not int
+                or output_token_limit < 0
+            ):
+                raise StoreIntegrityError("provider token reservation is invalid")
+            existing = self._connection.execute(
+                "SELECT 1 FROM provider_requests WHERE attempt_id = ? AND task_id = ?",
+                (attempt_id, task_id),
+            ).fetchone()
+            if existing is not None:
+                raise ProviderRequestLimitExceeded(
+                    "provider request was already reserved for this attempt and task"
+                )
+            count = self._connection.execute(
+                "SELECT COUNT(*) FROM provider_requests WHERE experiment_id = ? "
+                "AND (dispatched_at IS NOT NULL OR status = 'reserved')",
+                (experiment_id,),
+            ).fetchone()
+            if count is not None and int(count[0]) >= config.budgets.max_provider_requests:
+                raise ProviderRequestLimitExceeded(
+                    "max_provider_requests exhausted before provider call"
+                )
+            prior_requests = self._connection.execute(
+                "SELECT status, input_tokens, output_tokens, input_token_reserve, "
+                "output_token_limit, dispatched_at FROM provider_requests "
+                "WHERE experiment_id = ?",
+                (experiment_id,),
+            ).fetchall()
+            committed_tokens = sum(
+                _provider_request_budget_tokens(item, config)
+                for item in prior_requests
+            )
+            if committed_tokens + input_token_reserve + output_token_limit > (
+                config.budgets.max_tokens
+            ):
+                raise ProviderTokenBudgetExceeded(
+                    "max_tokens cannot cover the next provider request's input reserve "
+                    "and configured output limit"
+                )
+            self._connection.execute(
+                """
+                INSERT INTO provider_requests (
+                    request_id, experiment_id, candidate_id, attempt_id, task_id,
+                    role, status, input_token_reserve, output_token_limit, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    request_id,
+                    experiment_id,
+                    candidate_id,
+                    attempt_id,
+                    task_id,
+                    role.value,
+                    ProviderRequestStatus.RESERVED.value,
+                    input_token_reserve,
+                    output_token_limit,
+                    self._now(),
+                ),
+            )
+        return request_id
+
+    def mark_provider_request_dispatched(self, request_id: str) -> None:
+        """Persist the possibly billable boundary immediately before the HTTP call."""
+        with self._transaction():
+            row = self._connection.execute(
+                """
+                SELECT e.*, r.status AS request_status, r.dispatched_at
+                FROM provider_requests r
+                JOIN experiments e ON e.experiment_id = r.experiment_id
+                WHERE r.request_id = ?
+                """,
+                (request_id,),
+            ).fetchone()
+            if (
+                row is None
+                or str(row["request_status"]) != ProviderRequestStatus.RESERVED.value
+                or row["dispatched_at"] is not None
+            ):
+                raise StoreIntegrityError("provider request cannot be dispatched twice")
+            config = ExperimentDefinition.model_validate_json(str(row["config_json"]))
+            if config.evaluation.mode.value == "REAL":
+                identity, _manifest = self._read_frozen_evaluation_evidence(row, config)
+                if identity is None:
+                    raise EvaluationIdentityIntegrityError(
+                        "provider dispatch has no frozen evaluation identity"
+                    )
+                verify_current_evaluation_identity(
+                    config,
+                    identity,
+                    phase="provider_request_dispatch",
+                )
+            cursor = self._connection.execute(
+                "UPDATE provider_requests SET dispatched_at = ? "
+                "WHERE request_id = ? AND status = ? AND dispatched_at IS NULL",
+                (
+                    self._now(),
+                    request_id,
+                    ProviderRequestStatus.RESERVED.value,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise StoreIntegrityError("provider request cannot be dispatched twice")
+
+    def settle_provider_request(
+        self,
+        request_id: str,
+        *,
+        status: ProviderRequestStatus,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        failure_category: str | None = None,
+        http_status: int | None = None,
+        outcome_unknown: bool = False,
+    ) -> None:
+        if status is ProviderRequestStatus.RESERVED:
+            raise ValueError("a provider request can only settle as succeeded or failed")
+        if input_tokens is not None and (type(input_tokens) is not int or input_tokens < 0):
+            raise ValueError("provider input token usage must be a nonnegative integer or null")
+        if output_tokens is not None and (type(output_tokens) is not int or output_tokens < 0):
+            raise ValueError("provider output token usage must be a nonnegative integer or null")
+        if failure_category not in {
+            None,
+            "missing_key",
+            "http_error",
+            "connection_error",
+            "timeout",
+            "invalid_response",
+        }:
+            raise ValueError("provider failure category is not supported")
+        if http_status is not None and (
+            type(http_status) is not int or not 100 <= http_status <= 599
+        ):
+            raise ValueError("provider HTTP status must be between 100 and 599")
+        with self._transaction():
+            cursor = self._connection.execute(
+                """
+                UPDATE provider_requests
+                SET status = ?, input_tokens = ?, output_tokens = ?,
+                    failure_category = ?, http_status = ?, outcome_unknown = ?, finished_at = ?
+                WHERE request_id = ? AND status = ? AND dispatched_at IS NOT NULL
+                """,
+                (
+                    status.value,
+                    input_tokens,
+                    output_tokens,
+                    failure_category,
+                    http_status,
+                    int(outcome_unknown),
+                    self._now(),
+                    request_id,
+                    ProviderRequestStatus.RESERVED.value,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise StoreIntegrityError(
+                    "provider request reservation is missing or already settled"
+                )
+
+    def count_provider_requests(self, experiment_id: str) -> int:
+        row = self._connection.execute(
+            "SELECT COUNT(*) FROM provider_requests WHERE experiment_id = ? "
+            "AND dispatched_at IS NOT NULL",
+            (experiment_id,),
+        ).fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def count_provider_requests_for_attempt(self, attempt_id: str) -> int:
+        row = self._connection.execute(
+            "SELECT COUNT(*) FROM provider_requests WHERE attempt_id = ? "
+            "AND dispatched_at IS NOT NULL",
+            (attempt_id,),
+        ).fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def list_provider_requests(self, experiment_id: str) -> tuple[ProviderRequestRecord, ...]:
+        rows = self._connection.execute(
+            "SELECT * FROM provider_requests WHERE experiment_id = "
+            "? ORDER BY created_at, request_id",
+            (experiment_id,),
+        ).fetchall()
+        return tuple(
+            ProviderRequestRecord(
+                request_id=str(row["request_id"]),
+                experiment_id=str(row["experiment_id"]),
+                candidate_id=str(row["candidate_id"]),
+                attempt_id=str(row["attempt_id"]),
+                task_id=str(row["task_id"]),
+                role=EvaluationRole(str(row["role"])),
+                status=ProviderRequestStatus(str(row["status"])),
+                input_tokens=(
+                    int(row["input_tokens"]) if row["input_tokens"] is not None else None
+                ),
+                output_tokens=(
+                    int(row["output_tokens"]) if row["output_tokens"] is not None else None
+                ),
+                input_token_reserve=(
+                    int(row["input_token_reserve"])
+                    if row["input_token_reserve"] is not None
+                    else None
+                ),
+                output_token_limit=(
+                    int(row["output_token_limit"])
+                    if row["output_token_limit"] is not None
+                    else None
+                ),
+                dispatched_at=str(row["dispatched_at"]) if row["dispatched_at"] else None,
+                outcome_unknown=bool(row["outcome_unknown"]),
+                failure_category=_provider_failure_category(row["failure_category"]),
+                http_status=int(row["http_status"]) if row["http_status"] is not None else None,
+                created_at=str(row["created_at"]),
+                finished_at=str(row["finished_at"]) if row["finished_at"] else None,
+            )
+            for row in rows
+        )
 
     def count_attempts(self, experiment_id: str) -> int:
         row = self._connection.execute(
@@ -2546,16 +3824,18 @@ class SQLiteStore:
 
     def find_certification(self, evaluation_key: str) -> StoredCertification | None:
         row = self._connection.execute(
-            "SELECT evaluation_json, score, contract_digest FROM certified_evaluations "
+            "SELECT experiment_id, evaluation_json, score, contract_digest "
+            "FROM certified_evaluations "
             "WHERE evaluation_key = ?",
             (evaluation_key,),
         ).fetchone()
         if row is None:
             return None
-        return StoredCertification(
-            evaluation=CertifiedEvaluation.model_validate_json(str(row["evaluation_json"])),
-            score=float(row["score"]),
-            contract_digest=str(row["contract_digest"]),
+        return self._validated_stored_certification(
+            str(row["experiment_id"]),
+            CertifiedEvaluation.model_validate_json(str(row["evaluation_json"])),
+            float(row["score"]),
+            str(row["contract_digest"]),
         )
 
     def certification_for_candidate(
@@ -2579,10 +3859,66 @@ class SQLiteStore:
         ).fetchone()
         if row is None:
             return None
+        return self._validated_stored_certification(
+            experiment_id,
+            CertifiedEvaluation.model_validate_json(str(row["evaluation_json"])),
+            float(row["score"]),
+            str(row["contract_digest"]),
+        )
+
+    def _validated_stored_certification(
+        self,
+        experiment_id: str,
+        evaluation: CertifiedEvaluation,
+        score: float,
+        contract_digest: str,
+    ) -> StoredCertification:
+        checkpoint = self.get_experiment(experiment_id)
+        protocol = checkpoint.config.evaluation.baseline_protocol
+        expected_version = 1
+        if checkpoint.evaluation_identity is not None:
+            expected_version = (
+                4
+                if checkpoint.evaluation_identity.manifest_version
+                == "evoagent-evaluation-identity-v4"
+                else 3
+            )
+        elif protocol.uses_shared_public_context:
+            expected_version = 2
+        if evaluation.receipt_version != expected_version:
+            raise EvaluationIdentityIntegrityError(
+                "stored receipt version does not match the experiment identity protocol"
+            )
+        if evaluation.evaluation_identity != checkpoint.evaluation_identity:
+            raise EvaluationIdentityIntegrityError(
+                "stored receipt identity does not match the experiment freeze"
+            )
+        expected_receipt = certified_receipt_digest(
+            receipt_version=evaluation.receipt_version,
+            evaluation_key=evaluation.evaluation_key,
+            task_results=evaluation.task_results,
+            score=score,
+            scorer_identity=evaluation.scorer_identity,
+            evaluation_identity=evaluation.evaluation_identity,
+        )
+        if evaluation.receipt_digest != expected_receipt:
+            raise EvaluationIdentityIntegrityError("stored receipt digest is invalid")
+        if expected_version != 2:
+            expected_contract = canonical_sha256(
+                build_frozen_evaluation_contract(
+                    checkpoint.config,
+                    role=evaluation.role,
+                    evaluation_identity=checkpoint.evaluation_identity,
+                )
+            )
+            if contract_digest != expected_contract:
+                raise EvaluationIdentityIntegrityError(
+                    "stored receipt contract does not match the experiment freeze"
+                )
         return StoredCertification(
-            evaluation=CertifiedEvaluation.model_validate_json(str(row["evaluation_json"])),
-            score=float(row["score"]),
-            contract_digest=str(row["contract_digest"]),
+            evaluation=evaluation,
+            score=score,
+            contract_digest=contract_digest,
         )
 
     def insert_certification(
@@ -2602,12 +3938,13 @@ class SQLiteStore:
                 (evaluation.evaluation_key,),
             ).fetchone()
             if existing_row is not None:
-                existing = StoredCertification(
-                    evaluation=CertifiedEvaluation.model_validate_json(
+                existing = self._validated_stored_certification(
+                    str(existing_row["experiment_id"]),
+                    CertifiedEvaluation.model_validate_json(
                         str(existing_row["evaluation_json"])
                     ),
-                    score=float(existing_row["score"]),
-                    contract_digest=str(existing_row["contract_digest"]),
+                    float(existing_row["score"]),
+                    str(existing_row["contract_digest"]),
                 )
                 if (
                     str(existing_row["experiment_id"]) != experiment_id
@@ -2657,15 +3994,66 @@ class SQLiteStore:
             )
             if score != expected_score:
                 raise StoreIntegrityError("certified score does not match its task results")
-            expected_receipt = canonical_sha256(
-                {
-                    "receipt_version": 1,
-                    "evaluation_key": evaluation.evaluation_key,
-                    "task_results": [
-                        result.model_dump(mode="json") for result in evaluation.task_results
-                    ],
-                    "score": score,
-                }
+            experiment_row = self._connection.execute(
+                "SELECT * FROM experiments WHERE experiment_id = ?",
+                (experiment_id,),
+            ).fetchone()
+            if experiment_row is None:
+                raise StoreIntegrityError("certification has no frozen experiment config")
+            config = ExperimentDefinition.model_validate_json(str(experiment_row["config_json"]))
+            frozen_identity, _run_manifest = self._read_frozen_evaluation_evidence(
+                experiment_row,
+                config,
+            )
+            is_legacy_v2 = (
+                config.evaluation.baseline_protocol.uses_shared_public_context
+                and frozen_identity is None
+            )
+            if frozen_identity is None:
+                expected_receipt_version = 2 if is_legacy_v2 else 1
+            elif frozen_identity.manifest_version == "evoagent-evaluation-identity-v4":
+                expected_receipt_version = 4
+            else:
+                expected_receipt_version = 3
+            if evaluation.receipt_version != expected_receipt_version:
+                raise StoreIntegrityError(
+                    "certification receipt version does not match its protocol"
+                )
+            expected_scorer_identity = (
+                build_scorer_identity(config) if is_legacy_v2 else None
+            )
+            if evaluation.scorer_identity != expected_scorer_identity:
+                raise StoreIntegrityError(
+                    "certification legacy scorer identity does not match the working tree"
+                )
+            if evaluation.evaluation_identity != frozen_identity:
+                raise StoreIntegrityError(
+                    "certification evaluation identity does not match the experiment freeze"
+                )
+            expected_contract = canonical_sha256(
+                build_frozen_evaluation_contract(
+                    config,
+                    role=evaluation.role,
+                    evaluation_identity=frozen_identity,
+                )
+            )
+            if contract_digest != expected_contract:
+                raise EvaluationIdentityIntegrityError(
+                    "certification contract digest does not match the frozen identity"
+                )
+            if frozen_identity is not None:
+                verify_current_evaluation_identity(
+                    config,
+                    frozen_identity,
+                    phase="certification_sqlite_insert",
+                )
+            expected_receipt = certified_receipt_digest(
+                receipt_version=evaluation.receipt_version,
+                evaluation_key=evaluation.evaluation_key,
+                task_results=evaluation.task_results,
+                score=score,
+                scorer_identity=evaluation.scorer_identity,
+                evaluation_identity=evaluation.evaluation_identity,
             )
             if evaluation.receipt_digest != expected_receipt:
                 raise StoreIntegrityError("certification receipt digest does not match its results")
@@ -2703,6 +4091,11 @@ class SQLiteStore:
                     self._now(),
                 ),
             )
+            self._insert_certified_output_artifacts(
+                experiment_id,
+                candidate_id,
+                evaluation,
+            )
         return (
             StoredCertification(
                 evaluation=evaluation,
@@ -2712,6 +4105,82 @@ class SQLiteStore:
             True,
         )
 
+    def _insert_certified_output_artifacts(
+        self,
+        experiment_id: str,
+        candidate_id: str,
+        evaluation: CertifiedEvaluation,
+    ) -> None:
+        frozen = self._connection.execute(
+            """
+            SELECT e.config_json, c.generation
+            FROM experiments e
+            JOIN candidates c ON c.experiment_id = e.experiment_id
+            WHERE e.experiment_id = ? AND c.candidate_id = ?
+            """,
+            (experiment_id, candidate_id),
+        ).fetchone()
+        if frozen is None:
+            raise StoreIntegrityError("certified artifact link has no frozen candidate")
+        config = ExperimentDefinition.model_validate_json(str(frozen["config_json"]))
+        requires_artifacts = (
+            config.evaluation.mode.value == "REAL" and int(frozen["generation"]) > 0
+        )
+        for result in evaluation.task_results:
+            if result.code_artifact_id is None:
+                if requires_artifacts:
+                    raise StoreIntegrityError(
+                        "REAL generated-code certification requires output artifacts"
+                    )
+                continue
+            if (
+                result.code_artifact_sha256 is None
+                or result.code_artifact_size_bytes is None
+                or result.task_content_digest is None
+            ):
+                raise StoreIntegrityError("certified model output reference is incomplete")
+            evidence = self._connection.execute(
+                """
+                SELECT evidence_id, artifact_id, artifact_sha256, byte_length,
+                    experiment_id, candidate_id, attempt_id, task_id, role,
+                    task_content_digest
+                FROM model_output_artifacts
+                WHERE attempt_id = ? AND task_id = ?
+                """,
+                (evaluation.source_attempt_id, result.task_id),
+            ).fetchone()
+            if evidence is None or (
+                str(evidence["artifact_id"]) != result.code_artifact_id
+                or str(evidence["artifact_sha256"]) != result.code_artifact_sha256
+                or int(evidence["byte_length"]) != result.code_artifact_size_bytes
+                or str(evidence["experiment_id"]) != experiment_id
+                or str(evidence["candidate_id"]) != candidate_id
+                or str(evidence["attempt_id"]) != evaluation.source_attempt_id
+                    or str(evidence["task_id"]) != result.task_id
+                or str(evidence["role"]) != result.role.value
+                or str(evidence["task_content_digest"]) != result.task_content_digest
+            ):
+                raise StoreIntegrityError(
+                    "certified result does not match its persisted model output artifact"
+                )
+            self._connection.execute(
+                """
+                INSERT INTO certified_output_artifacts (
+                    evaluation_key, evidence_id, receipt_digest, artifact_id,
+                    artifact_sha256, task_id, attempt_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    evaluation.evaluation_key,
+                    str(evidence["evidence_id"]),
+                    evaluation.receipt_digest,
+                    result.code_artifact_id,
+                    result.code_artifact_sha256,
+                    result.task_id,
+                    evaluation.source_attempt_id,
+                ),
+            )
+
     def list_certifications(self, experiment_id: str) -> tuple[StoredCertification, ...]:
         rows = self._connection.execute(
             "SELECT evaluation_json, score, contract_digest FROM certified_evaluations "
@@ -2719,10 +4188,11 @@ class SQLiteStore:
             (experiment_id,),
         ).fetchall()
         return tuple(
-            StoredCertification(
-                evaluation=CertifiedEvaluation.model_validate_json(str(row["evaluation_json"])),
-                score=float(row["score"]),
-                contract_digest=str(row["contract_digest"]),
+            self._validated_stored_certification(
+                experiment_id,
+                CertifiedEvaluation.model_validate_json(str(row["evaluation_json"])),
+                float(row["score"]),
+                str(row["contract_digest"]),
             )
             for row in rows
         )
@@ -3326,3 +4796,43 @@ class SQLiteStore:
                 occurred_at,
             ),
         )
+
+
+def _provider_failure_category(value: object) -> ProviderFailureCategory | None:
+    if value is None:
+        return None
+    allowed: tuple[ProviderFailureCategory, ...] = (
+        "missing_key",
+        "http_error",
+        "connection_error",
+        "timeout",
+        "invalid_response",
+    )
+    if value not in allowed:
+        raise StoreIntegrityError("provider request row has an unknown failure category")
+    return cast(ProviderFailureCategory, value)
+
+
+def _provider_request_budget_tokens(
+    row: sqlite3.Row,
+    config: ExperimentDefinition,
+) -> int:
+    if (
+        str(row["status"]) == ProviderRequestStatus.FAILED.value
+        and row["dispatched_at"] is None
+    ):
+        return 0
+    unknown_reserve = config.budgets.unknown_token_reserve
+    input_tokens = row["input_tokens"]
+    output_tokens = row["output_tokens"]
+    input_reserve = row["input_token_reserve"]
+    output_limit = row["output_token_limit"]
+    return (
+        int(input_tokens)
+        if input_tokens is not None
+        else int(input_reserve) if input_reserve is not None else unknown_reserve
+    ) + (
+        int(output_tokens)
+        if output_tokens is not None
+        else int(output_limit) if output_limit is not None else unknown_reserve
+    )

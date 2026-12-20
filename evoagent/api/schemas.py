@@ -108,6 +108,7 @@ class ScoreSummary(APIModel):
 
 class UsageBucketView(APIModel):
     attempts: int = Field(ge=0)
+    provider_requests: int = Field(ge=0)
     wall_seconds: float | None = Field(default=None, ge=0.0)
     input_tokens: int | None = Field(default=None, ge=0)
     output_tokens: int | None = Field(default=None, ge=0)
@@ -117,6 +118,7 @@ class UsageBucketView(APIModel):
 
 class UsageSummary(APIModel):
     attempts: int = Field(ge=0)
+    provider_requests: int = Field(ge=0)
     wall_seconds: float | None = Field(default=None, ge=0.0)
     input_tokens: int | None = Field(default=None, ge=0)
     output_tokens: int | None = Field(default=None, ge=0)
@@ -130,6 +132,7 @@ class UsageSummary(APIModel):
 class BudgetView(APIModel):
     max_generations: int
     max_attempts: int
+    max_provider_requests: int
     max_wall_seconds: int
     max_tokens: int
     unknown_token_policy: str
@@ -234,6 +237,8 @@ class TaskOutcomeView(APIModel):
     input_tokens: int | None
     output_tokens: int | None
     cost_usd: float | None
+    tool_call_count: int
+    model_response_digest: str | None
     score: float
 
 

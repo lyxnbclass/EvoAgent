@@ -13,6 +13,8 @@ import evoagent.worker as worker_module
 from evoagent.core.contracts import JobStatus
 from evoagent.core.engine import EvolutionEngine as RealEvolutionEngine
 from evoagent.core.engine_contracts import EvolutionState
+from evoagent.evaluation.coding_benchmark import CodingBenchmarkEvaluator
+from evoagent.evaluation.fake import DeterministicFixtureEvaluator
 from evoagent.storage.sqlite_store import (
     ExperimentCheckpoint,
     JobLease,
@@ -24,9 +26,19 @@ from evoagent.worker import PersistentWorker
 class CheckpointControlledEngine:
     """Pause only named DEMO jobs after the persisted baseline checkpoint."""
 
-    def __init__(self, store: SQLiteStore) -> None:
+    def __init__(
+        self,
+        store: SQLiteStore,
+        *,
+        evaluator: DeterministicFixtureEvaluator | CodingBenchmarkEvaluator | None = None,
+        allow_real: bool = False,
+    ) -> None:
         self.store = store
-        self.engine = RealEvolutionEngine(store)
+        self.engine = RealEvolutionEngine(
+            store,
+            evaluator=evaluator,
+            allow_real=allow_real,
+        )
 
     def run(
         self,

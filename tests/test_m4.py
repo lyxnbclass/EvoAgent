@@ -448,6 +448,7 @@ class M4BudgetTests(unittest.TestCase):
         def usage(wall_seconds: float) -> RunUsage:
             empty_bucket = UsageBucket(
                 attempts=0,
+                provider_requests=0,
                 wall_seconds=0.0,
                 input_tokens=0,
                 output_tokens=0,
@@ -460,6 +461,7 @@ class M4BudgetTests(unittest.TestCase):
                 search=empty_bucket,
                 final_evaluation=empty_bucket,
                 attempts=1,
+                provider_requests=0,
                 wall_seconds=wall_seconds,
                 tokens_used_for_budget=0,
                 unknown_token_fields=0,

@@ -48,7 +48,7 @@ class PersistentSQLiteWorkerTests(unittest.TestCase):
 
         with SQLiteStore(self.database) as migrated:
             version = migrated._connection.execute("PRAGMA user_version").fetchone()[0]
-            self.assertEqual(version, 11)
+            self.assertEqual(version, 15)
             self.assertIsNotNone(
                 migrated._connection.execute(
                     "SELECT name FROM sqlite_master WHERE type='table' AND name='jobs'"
@@ -70,7 +70,7 @@ class PersistentSQLiteWorkerTests(unittest.TestCase):
 
         with SQLiteStore(self.database) as migrated:
             version = migrated._connection.execute("PRAGMA user_version").fetchone()[0]
-            self.assertEqual(version, 11)
+            self.assertEqual(version, 15)
             request = migrated._connection.execute(
                 "SELECT job_id, request_fingerprint FROM job_requests "
                 "WHERE idempotency_key = ?",
@@ -92,8 +92,66 @@ class PersistentSQLiteWorkerTests(unittest.TestCase):
                 str(row["name"])
                 for row in migrated._connection.execute("PRAGMA table_info(jobs)")
             }
-            self.assertEqual(version, 11)
+            self.assertEqual(version, 15)
             self.assertIn("lease_token", columns)
+
+        self.store = SQLiteStore(self.database)
+
+    def test_schema_v12_migration_adds_provider_request_ledger(self) -> None:
+        for trigger in (
+            "provider_request_insert_guard",
+            "provider_request_identity_immutable",
+            "provider_request_status_transition_guard",
+            "provider_request_no_delete",
+        ):
+            self.store._connection.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+        self.store._connection.execute("DROP TABLE provider_requests")
+        self.store._connection.execute("PRAGMA user_version = 12")
+        self.store.close()
+
+        with SQLiteStore(self.database) as migrated:
+            version = migrated._connection.execute("PRAGMA user_version").fetchone()[0]
+            self.assertEqual(version, 15)
+            self.assertIsNotNone(
+                migrated._connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' "
+                    "AND name='provider_requests'"
+                ).fetchone()
+            )
+
+        self.store = SQLiteStore(self.database)
+
+    def test_schema_v13_migration_adds_request_reservation_and_recovery_fields(self) -> None:
+        for trigger in (
+            "provider_request_insert_guard",
+            "provider_request_identity_immutable",
+            "provider_request_status_transition_guard",
+            "provider_request_no_delete",
+        ):
+            self.store._connection.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+        for column in (
+            "outcome_unknown",
+            "dispatched_at",
+            "output_token_limit",
+            "input_token_reserve",
+        ):
+            self.store._connection.execute(
+                f"ALTER TABLE provider_requests DROP COLUMN {column}"
+            )
+        self.store._connection.execute("PRAGMA user_version = 13")
+        self.store.close()
+
+        with SQLiteStore(self.database) as migrated:
+            version = migrated._connection.execute("PRAGMA user_version").fetchone()[0]
+            columns = {
+                str(row["name"])
+                for row in migrated._connection.execute("PRAGMA table_info(provider_requests)")
+            }
+            self.assertEqual(version, 15)
+            self.assertTrue(
+                {"input_token_reserve", "output_token_limit", "dispatched_at", "outcome_unknown"}
+                <= columns
+            )
 
         self.store = SQLiteStore(self.database)
 

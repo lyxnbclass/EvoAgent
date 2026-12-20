@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import stat
 import subprocess
 import tempfile
+from collections.abc import Callable
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import Final, Literal, cast
 
 from evoagent.core.mutation import (
     MutationPathError,
@@ -22,10 +25,73 @@ from evoagent.core.mutation import (
 
 _IDENTIFIER: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 _ZERO_SHA1: Final[str] = "0" * 40
+_MAX_DIAGNOSTIC_STDERR: Final[int] = 80
+_MAX_WORKER_DIAGNOSTIC_LENGTH: Final[int] = 500
+_SNAPSHOT_STATES: Final[tuple[str, ...]] = ("not_started", "succeeded", "failed", "unknown")
+
+SnapshotState = Literal["not_started", "succeeded", "failed", "unknown"]
 
 
 class CandidateSnapshotError(RuntimeError):
     """A candidate Git snapshot could not be safely created or verified."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        operation: str = "snapshot",
+        error_category: str = "snapshot_invariant",
+        exit_code: int | None = None,
+        stderr: bytes | str | None = None,
+        completed_stage: str | None = None,
+        failed_stage: str | None = None,
+        pending_stage: str | None = None,
+        git_commit_state: SnapshotState = "unknown",
+        candidate_ref_state: SnapshotState = "unknown",
+        sqlite_snapshot_state: SnapshotState = "unknown",
+    ) -> None:
+        super().__init__(message)
+        self.operation = _safe_git_operation(operation)
+        self.error_category = _safe_error_category(error_category)
+        self.exit_code = (
+            exit_code
+            if type(exit_code) is int and -999_999 <= exit_code <= 999_999
+            else None
+        )
+        self.stderr = _safe_git_stderr(stderr) if stderr else None
+        self.completed_stage = _safe_git_stage(completed_stage)
+        self.failed_stage = _safe_git_stage(failed_stage)
+        self.pending_stage = _safe_git_stage(pending_stage)
+        self.git_commit_state = _safe_snapshot_state(git_commit_state)
+        self.candidate_ref_state = _safe_snapshot_state(candidate_ref_state)
+        self.sqlite_snapshot_state = _safe_snapshot_state(sqlite_snapshot_state)
+
+    @property
+    def diagnostic_record(self) -> str:
+        """A bounded, secret-free record suitable for existing Worker error fields."""
+        return serialize_bounded_diagnostic(
+            {
+                "kind": "candidate_snapshot_error",
+                "operation": self.operation,
+                "error_category": self.error_category,
+                "exit_code": self.exit_code,
+                "completed_stage": self.completed_stage,
+                "failed_stage": self.failed_stage,
+                "pending_stage": self.pending_stage,
+                "git_commit_state": self.git_commit_state,
+                "candidate_ref_state": self.candidate_ref_state,
+                "sqlite_snapshot_state": self.sqlite_snapshot_state,
+                "stderr": self.stderr,
+            }
+        )
+
+    @property
+    def safe_status_reason(self) -> str:
+        """Return the non-sensitive summary exposed by experiment status APIs."""
+        return (
+            "candidate snapshot failed "
+            f"(operation={self.operation}, category={self.error_category})"
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +104,179 @@ class CandidateGitSnapshot:
     diff: bytes
 
 
+@dataclass(slots=True)
+class _SnapshotProgress:
+    operation: str = "snapshot"
+    completed_stage: str | None = None
+    failed_stage: str | None = None
+    pending_stage: str | None = None
+    git_commit_state: SnapshotState = "not_started"
+    candidate_ref_state: SnapshotState = "not_started"
+    sqlite_snapshot_state: SnapshotState = "not_started"
+
+    def begin(self, stage: str, *, operation: str = "snapshot") -> None:
+        self.operation = operation
+        self.pending_stage = stage
+        self.failed_stage = None
+
+    def complete(self, stage: str) -> None:
+        self.completed_stage = stage
+        self.failed_stage = None
+        self.pending_stage = None
+
+    def fail(self, stage: str, *, pending_stage: str | None = "manual_reconciliation") -> None:
+        self.failed_stage = stage
+        self.pending_stage = pending_stage
+
+    def as_error(self, error: CandidateSnapshotError) -> CandidateSnapshotError:
+        failed_stage = self.failed_stage or self.pending_stage or error.failed_stage
+        pending_stage = self.pending_stage or error.pending_stage
+        return CandidateSnapshotError(
+            str(error),
+            operation=(self.operation if error.operation == "snapshot" else error.operation),
+            error_category=error.error_category,
+            exit_code=error.exit_code,
+            stderr=error.stderr,
+            completed_stage=self.completed_stage or error.completed_stage,
+            failed_stage=failed_stage,
+            pending_stage=pending_stage,
+            git_commit_state=self.git_commit_state,
+            candidate_ref_state=self.candidate_ref_state,
+            sqlite_snapshot_state=self.sqlite_snapshot_state,
+        )
+
+
+def serialize_bounded_diagnostic(
+    fields: dict[str, object],
+    *,
+    max_chars: int = _MAX_WORKER_DIAGNOSTIC_LENGTH,
+) -> str:
+    """Serialize a bounded diagnostic without ever returning partial JSON."""
+    if max_chars < 2:
+        raise ValueError("diagnostic limit must allow a complete JSON object")
+    bounded = _limit_diagnostic_fields(fields)
+    record = _serialize_diagnostic_fields(bounded)
+    if len(record) <= max_chars:
+        return record
+
+    stderr = bounded.get("stderr")
+    if isinstance(stderr, str):
+        low, high = 0, len(stderr)
+        best: str | None = None
+        while low <= high:
+            middle = (low + high) // 2
+            candidate = dict(bounded)
+            candidate["stderr"] = stderr[:middle] or None
+            serialized = _serialize_diagnostic_fields(candidate)
+            if len(serialized) <= max_chars:
+                best = serialized
+                low = middle + 1
+            else:
+                high = middle - 1
+        if best is not None:
+            return best
+
+    fallback = _minimal_diagnostic_fields(bounded)
+    record = _serialize_diagnostic_fields(fallback)
+    if len(record) <= max_chars:
+        return record
+    for optional_field in (
+        "stderr",
+        "completed_stage",
+        "git_commit_state",
+        "candidate_ref_state",
+        "sqlite_snapshot_state",
+    ):
+        fallback.pop(optional_field, None)
+        record = _serialize_diagnostic_fields(fallback)
+        if len(record) <= max_chars:
+            return record
+
+    compact = {
+        "kind": "candidate_snapshot_error",
+        "operation": _safe_git_operation(str(fields.get("operation", "unknown"))),
+        "error_category": _safe_error_category(
+            str(fields.get("error_category", "diagnostic_truncated"))
+        ),
+        "exit_code": fields.get("exit_code")
+        if type(fields.get("exit_code")) is int
+        else None,
+    }
+    for field in ("operation", "error_category"):
+        value = compact[field]
+        if isinstance(value, str):
+            compact[field] = value[:8]
+    record = _serialize_diagnostic_fields(compact)
+    if len(record) <= max_chars:
+        return record
+
+    minimal = _serialize_diagnostic_fields({"kind": "diagnostic_truncated"})
+    return minimal if len(minimal) <= max_chars else "{}"
+
+
+def _limit_diagnostic_fields(fields: dict[str, object]) -> dict[str, object]:
+    limits = {
+        "kind": 48,
+        "operation": 32,
+        "error_category": 48,
+        "completed_stage": 48,
+        "failed_stage": 48,
+        "pending_stage": 48,
+        "stderr": _MAX_DIAGNOSTIC_STDERR,
+    }
+    bounded = dict(fields)
+    for field, limit in limits.items():
+        value = bounded.get(field)
+        if isinstance(value, str):
+            bounded[field] = (
+                _safe_git_stderr(value) if field == "stderr" else value[:limit]
+            )
+    return bounded
+
+
+def _minimal_diagnostic_fields(fields: dict[str, object]) -> dict[str, object]:
+    return {
+        "kind": "candidate_snapshot_error",
+        "operation": str(fields.get("operation", "unknown"))[:16],
+        "error_category": str(fields.get("error_category", "diagnostic_truncated"))[:24],
+        "exit_code": fields.get("exit_code"),
+        "completed_stage": None,
+        "failed_stage": (
+            fields.get("failed_stage")
+            if isinstance(fields.get("failed_stage"), str)
+            else None
+        ),
+        "pending_stage": (
+            fields.get("pending_stage")
+            if isinstance(fields.get("pending_stage"), str)
+            else None
+        ),
+        "git_commit_state": _safe_snapshot_state(fields.get("git_commit_state")),
+        "candidate_ref_state": _safe_snapshot_state(fields.get("candidate_ref_state")),
+        "sqlite_snapshot_state": _safe_snapshot_state(fields.get("sqlite_snapshot_state")),
+        "stderr": None,
+    }
+
+
+def _serialize_diagnostic_fields(fields: dict[str, object]) -> str:
+    # Escaping non-ASCII keeps SQLite text encoding safe for any captured Git output.
+    return json.dumps(fields, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+
+
+def _safe_snapshot_state(value: object) -> SnapshotState:
+    if isinstance(value, str) and value in _SNAPSHOT_STATES:
+        return cast(SnapshotState, value)
+    return "unknown"
+
+
+def _safe_git_stage(stage: str | None) -> str | None:
+    if stage is None:
+        return None
+    if re.fullmatch(r"[a-z][a-z0-9_-]{0,47}", stage):
+        return stage
+    return "unknown"
+
+
 class CandidateGitStore:
     """Keep candidate history in an independent Git repository per experiment."""
 
@@ -47,8 +286,81 @@ class CandidateGitStore:
         self._hooks_directory = tempfile.TemporaryDirectory(prefix="evoagent-hooks-")
         self._hooks_path = Path(self._hooks_directory.name).resolve(strict=True)
         self._audited_repositories: set[Path] = set()
+        self._active_progress: ContextVar[_SnapshotProgress | None] = ContextVar(
+            f"candidate_git_progress_{id(self)}", default=None
+        )
+
+    def _run_with_progress(
+        self,
+        initial_stage: str,
+        operation: Callable[[], CandidateGitSnapshot],
+        *,
+        sqlite_snapshot_state: SnapshotState = "not_started",
+    ) -> CandidateGitSnapshot:
+        progress = _SnapshotProgress(
+            operation="filesystem",
+            pending_stage=initial_stage,
+            sqlite_snapshot_state=sqlite_snapshot_state,
+        )
+        token: Token[_SnapshotProgress | None] = self._active_progress.set(progress)
+        try:
+            return operation()
+        except CandidateSnapshotError as exc:
+            if progress.failed_stage is None:
+                progress.fail(progress.pending_stage or initial_stage)
+            raise progress.as_error(exc) from exc
+        except OSError as exc:
+            stage = progress.pending_stage or initial_stage
+            progress.operation = "filesystem"
+            progress.fail(stage)
+            error = CandidateSnapshotError(
+                "candidate snapshot filesystem operation failed",
+                operation="filesystem",
+                error_category="filesystem_error",
+            )
+            raise progress.as_error(error) from exc
+        except UnicodeError as exc:
+            stage = progress.pending_stage or initial_stage
+            progress.operation = "git-output"
+            progress.fail(stage)
+            error = CandidateSnapshotError(
+                "candidate Git output could not be safely decoded",
+                operation="git-output",
+                error_category="invalid_git_output",
+            )
+            raise progress.as_error(error) from exc
+        finally:
+            self._active_progress.reset(token)
+
+    def _current_progress(self) -> _SnapshotProgress:
+        progress = self._active_progress.get()
+        if progress is None:
+            raise RuntimeError("candidate snapshot progress is unavailable")
+        return progress
 
     def commit_candidate(
+        self,
+        experiment_id: str,
+        candidate_id: str,
+        parent_candidate_id: str | None,
+        parent_commit: str | None,
+        candidate_files: dict[str, str],
+        allowlist: tuple[str, ...],
+    ) -> CandidateGitSnapshot:
+        """Commit or recover a candidate with structured stage tracking."""
+        return self._run_with_progress(
+            "candidate_snapshot_prepare",
+            lambda: self._commit_candidate(
+                experiment_id,
+                candidate_id,
+                parent_candidate_id,
+                parent_commit,
+                candidate_files,
+                allowlist,
+            ),
+        )
+
+    def _commit_candidate(
         self,
         experiment_id: str,
         candidate_id: str,
@@ -62,12 +374,21 @@ class CandidateGitStore:
         self._validate_id(candidate_id, "candidate_id")
         validate_mutation_allowlist(allowlist)
         validate_candidate_file_paths(candidate_files)
+        progress = self._current_progress()
+        progress.begin("repository_initialization", operation="filesystem")
         repo = self._repository_path(experiment_id)
         self._initialize(repo)
+        progress.complete("repository_initialization")
         candidate_ref = self._candidate_ref(candidate_id)
 
+        progress.begin("candidate_ref_lookup", operation="rev-parse")
         existing = self._resolve_ref(repo, candidate_ref, required=False)
         if existing is not None:
+            progress.git_commit_state = "succeeded"
+            progress.candidate_ref_state = "succeeded"
+            progress.complete("candidate_ref_lookup")
+            progress.begin("snapshot_verification", operation="verify-snapshot")
+            self._verify_commit_subject(repo, existing, candidate_id)
             if parent_candidate_id is None:
                 parent_files: dict[str, str] = {}
             elif parent_commit is not None:
@@ -95,7 +416,10 @@ class CandidateGitStore:
                     raise CandidateSnapshotError(
                         "candidate parent commit does not match its parent ID"
                     )
+            progress.complete("snapshot_verification")
             return snapshot
+
+        progress.complete("candidate_ref_lookup")
 
         if parent_candidate_id is None:
             if parent_commit is not None:
@@ -120,26 +444,36 @@ class CandidateGitStore:
         except MutationPathError as exc:
             raise CandidateSnapshotError(str(exc)) from exc
 
-        head = self._git(repo, "rev-parse", "--verify", "HEAD", check=False)
-        if head.returncode == 0:
-            head_commit = head.stdout.decode("ascii").strip()
-            head_subject = self._git(repo, "show", "-s", "--format=%s", head_commit).stdout
-            if (
-                head_subject.decode("utf-8", errors="strict").strip()
-                == f"EvoAgent candidate {candidate_id}"
-                and self._parent_commit(repo, head_commit) == parent_commit
-            ):
-                snapshot = self._read_snapshot(repo, head_commit, candidate_files)
-                if snapshot.changed_paths != expected_changes:
-                    raise CandidateSnapshotError("interrupted Git commit has an unexpected diff")
-                self._validate_diff_paths(snapshot.changed_paths, allowlist)
-                self._git(repo, "update-ref", candidate_ref, head_commit)
-                return snapshot
+        progress.begin("interrupted_commit_recovery", operation="recover-commit")
+        interrupted = self._find_interrupted_candidate(
+            repo,
+            candidate_id,
+            parent_commit,
+            candidate_files,
+            expected_changes,
+            allowlist,
+        )
+        progress.complete("interrupted_commit_recovery")
+        if interrupted is not None:
+            progress.git_commit_state = "succeeded"
+            progress.begin("candidate_ref_publication", operation="update-ref")
+            self._publish_candidate_ref(repo, candidate_ref, interrupted.commit)
+            progress.begin("snapshot_verification", operation="verify-snapshot")
+            snapshot = self._read_snapshot(repo, interrupted.commit, candidate_files)
+            progress.complete("snapshot_verification")
+            return snapshot
 
+        progress.begin("worktree_preparation", operation="checkout")
         self._prepare_worktree(repo, parent_commit, allowlist)
+        progress.complete("worktree_preparation")
+        progress.begin("candidate_tree_write", operation="filesystem")
         self._write_candidate_tree(repo, parent_files, candidate_files, allowlist)
         self._audit_worktree(repo, allowlist)
+        progress.complete("candidate_tree_write")
+        progress.begin("index_staging", operation="add")
         self._stage_paths(repo, set(parent_files) | set(candidate_files))
+        progress.complete("index_staging")
+        progress.begin("snapshot_verification", operation="diff-tree")
         actual_changes = self._cached_changed_paths(repo)
         if actual_changes != expected_changes:
             raise CandidateSnapshotError("Git diff does not match the validated candidate changes")
@@ -148,20 +482,36 @@ class CandidateGitStore:
         diff = self._cached_diff(repo)
         if not diff:
             raise CandidateSnapshotError("Git produced an empty candidate diff")
+        progress.complete("snapshot_verification")
+
+        progress.begin("git_commit", operation="commit")
         result = self._git(
             repo, "commit", "--quiet", "--no-gpg-sign", "-m", f"EvoAgent candidate {candidate_id}"
         )
         del result
+        progress.git_commit_state = "succeeded"
+        progress.complete("git_commit")
+
+        progress.begin("commit_id_resolution", operation="rev-parse")
         commit = self._git(repo, "rev-parse", "--verify", "HEAD").stdout.decode("ascii").strip()
+        progress.complete("commit_id_resolution")
+
+        progress.begin("snapshot_verification", operation="verify-snapshot")
         actual_parent = self._parent_commit(repo, commit)
         if actual_parent != parent_commit:
             raise CandidateSnapshotError("candidate Git commit has an unexpected parent")
-        self._git(repo, "update-ref", candidate_ref, commit)
+        self._verify_commit_subject(repo, commit, candidate_id)
+        progress.complete("snapshot_verification")
+
+        progress.begin("candidate_ref_publication", operation="update-ref")
+        self._publish_candidate_ref(repo, candidate_ref, commit)
+        progress.begin("snapshot_verification", operation="verify-snapshot")
         snapshot = self._read_snapshot(repo, commit, candidate_files)
         if snapshot.changed_paths != expected_changes or snapshot.parent_commit != parent_commit:
             raise CandidateSnapshotError(
                 "committed candidate snapshot failed its post-commit audit"
             )
+        progress.complete("snapshot_verification")
         return snapshot
 
     def verify_candidate(
@@ -177,11 +527,51 @@ class CandidateGitStore:
         allowlist: tuple[str, ...],
     ) -> CandidateGitSnapshot:
         """Verify persisted SQLite provenance against the immutable Git ref and tree."""
+        return self._run_with_progress(
+            "snapshot_verification",
+            lambda: self._verify_candidate(
+                experiment_id,
+                candidate_id,
+                parent_candidate_id,
+                expected_commit,
+                expected_parent_commit,
+                expected_tree_id,
+                expected_diff_digest,
+                candidate_files,
+                allowlist,
+            ),
+            sqlite_snapshot_state="succeeded",
+        )
+
+    def _verify_candidate(
+        self,
+        experiment_id: str,
+        candidate_id: str,
+        parent_candidate_id: str | None,
+        expected_commit: str,
+        expected_parent_commit: str | None,
+        expected_tree_id: str,
+        expected_diff_digest: str,
+        candidate_files: dict[str, str],
+        allowlist: tuple[str, ...],
+    ) -> CandidateGitSnapshot:
+        """Verify persisted SQLite provenance against the immutable Git ref and tree."""
+        progress = self._current_progress()
+        progress.begin("candidate_ref_lookup", operation="rev-parse")
         repo = self._repository_path(experiment_id)
         self._initialize(repo)
         actual_commit = self.resolve_candidate_commit(experiment_id, candidate_id)
+        progress.git_commit_state = "succeeded"
+        progress.candidate_ref_state = "succeeded"
+        progress.complete("candidate_ref_lookup")
+        progress.begin("snapshot_verification", operation="verify-snapshot")
         if actual_commit != expected_commit:
-            raise CandidateSnapshotError("candidate commit does not match its recorded identity")
+            raise CandidateSnapshotError(
+                "candidate commit does not match its recorded identity",
+                operation="verify-ref",
+                error_category="candidate_ref_mismatch",
+            )
+        self._verify_commit_subject(repo, actual_commit, candidate_id)
         if parent_candidate_id is None:
             if expected_parent_commit is not None:
                 raise CandidateSnapshotError("baseline candidate has an unexpected Git parent")
@@ -199,7 +589,146 @@ class CandidateGitStore:
         ):
             raise CandidateSnapshotError("candidate Git snapshot provenance has changed")
         self._validate_diff_paths(snapshot.changed_paths, allowlist)
+        progress.complete("snapshot_verification")
         return snapshot
+
+    def _find_interrupted_candidate(
+        self,
+        repo: Path,
+        candidate_id: str,
+        parent_commit: str | None,
+        candidate_files: dict[str, str],
+        expected_changes: tuple[str, ...],
+        allowlist: tuple[str, ...],
+    ) -> CandidateGitSnapshot | None:
+        commits = self._candidate_commits(repo, candidate_id)
+        if not commits:
+            return None
+        if len(commits) != 1:
+            raise CandidateSnapshotError(
+                "multiple unpublished commits match one candidate identity",
+                operation="recover-commit",
+                error_category="ambiguous_candidate_commit",
+            )
+
+        commit = commits[0]
+        try:
+            snapshot = self._read_snapshot(repo, commit, candidate_files)
+        except CandidateSnapshotError as exc:
+            raise CandidateSnapshotError(
+                "unpublished candidate commit does not match the persisted candidate",
+                operation="recover-commit",
+                error_category="candidate_commit_mismatch",
+                exit_code=exc.exit_code,
+                stderr=exc.stderr,
+            ) from exc
+        if snapshot.parent_commit != parent_commit or snapshot.changed_paths != expected_changes:
+            raise CandidateSnapshotError(
+                "unpublished candidate commit has a different parent or diff",
+                operation="recover-commit",
+                error_category="candidate_commit_mismatch",
+            )
+        self._validate_diff_paths(snapshot.changed_paths, allowlist)
+        return snapshot
+
+    def _candidate_commits(self, repo: Path, candidate_id: str) -> tuple[str, ...]:
+        """Find matching commits in refs, reflogs, and dangling objects without mutating Git."""
+        candidates: set[str] = set()
+        head_commit = self._head_commit_if_exists(repo)
+        if head_commit is not None:
+            candidates.add(head_commit)
+
+        revisions = self._git(repo, "rev-list", "--all", "--reflog").stdout
+        candidates.update(line.decode("ascii") for line in revisions.splitlines())
+
+        fsck = self._git(
+            repo,
+            "fsck",
+            "--unreachable",
+            "--no-reflogs",
+            "--no-progress",
+        ).stdout
+        for line in fsck.splitlines():
+            fields = line.split()
+            if len(fields) == 3 and fields[:2] in (
+                [b"unreachable", b"commit"],
+                [b"dangling", b"commit"],
+            ):
+                candidates.add(fields[2].decode("ascii"))
+
+        expected_subject = f"EvoAgent candidate {candidate_id}"
+        matching: list[str] = []
+        for commit in sorted(candidates):
+            if re.fullmatch(r"[0-9a-f]{40}", commit) is None:
+                raise CandidateSnapshotError(
+                    "candidate repository returned an invalid commit identity",
+                    operation="recover-commit",
+                    error_category="invalid_git_object_id",
+                )
+            subject = self._git(repo, "show", "-s", "--format=%s", commit).stdout
+            if subject.decode("utf-8", errors="strict").strip() == expected_subject:
+                matching.append(commit)
+        return tuple(matching)
+
+    def _verify_commit_subject(self, repo: Path, commit: str, candidate_id: str) -> None:
+        subject = self._git(repo, "show", "-s", "--format=%s", commit).stdout
+        if subject.decode("utf-8", errors="strict").strip() != (
+            f"EvoAgent candidate {candidate_id}"
+        ):
+            raise CandidateSnapshotError(
+                "candidate ref points to a commit with a different candidate identity",
+                operation="verify-ref",
+                error_category="candidate_ref_mismatch",
+            )
+
+    def _publish_candidate_ref(self, repo: Path, candidate_ref: str, commit: str) -> None:
+        """Publish only into an absent ref; never replace a competing candidate ref."""
+        progress = self._current_progress()
+        progress.begin("candidate_ref_publication", operation="update-ref")
+        progress.candidate_ref_state = "unknown"
+        try:
+            self._git(repo, "update-ref", candidate_ref, commit, _ZERO_SHA1)
+        except CandidateSnapshotError as exc:
+            try:
+                published = self._resolve_ref(repo, candidate_ref, required=False)
+            except CandidateSnapshotError as verify_error:
+                progress.candidate_ref_state = "unknown"
+                progress.fail(
+                    "candidate_ref_publication",
+                    pending_stage="candidate_ref_reconciliation",
+                )
+                raise CandidateSnapshotError(
+                    "candidate ref state is unknown after update-ref failed",
+                    operation="update-ref",
+                    error_category="candidate_ref_state_unknown",
+                    exit_code=exc.exit_code,
+                    stderr=exc.stderr,
+                ) from verify_error
+            if published == commit:
+                progress.candidate_ref_state = "succeeded"
+                progress.complete("candidate_ref_publication")
+                return
+            if published is not None:
+                progress.candidate_ref_state = "failed"
+                progress.fail("candidate_ref_publication")
+                raise CandidateSnapshotError(
+                    "candidate ref was concurrently published to a different commit",
+                    operation="update-ref",
+                    error_category="candidate_ref_conflict",
+                    exit_code=exc.exit_code,
+                    stderr=exc.stderr,
+                ) from exc
+            progress.candidate_ref_state = "failed"
+            progress.fail("candidate_ref_publication")
+            raise CandidateSnapshotError(
+                "candidate commit exists but its ref could not be published",
+                operation="update-ref",
+                error_category=exc.error_category,
+                exit_code=exc.exit_code,
+                stderr=exc.stderr,
+            ) from exc
+        progress.candidate_ref_state = "succeeded"
+        progress.complete("candidate_ref_publication")
 
     def resolve_candidate_commit(self, experiment_id: str, candidate_id: str) -> str:
         """Resolve a candidate ID through its immutable namespaced Git ref."""
@@ -310,8 +839,8 @@ class CandidateGitStore:
             self._git(repo, "checkout", "--quiet", "--force", "--detach", parent_commit)
             self._git(repo, "reset", "--hard", parent_commit)
         else:
-            current = self._git(repo, "rev-parse", "--verify", "HEAD", check=False)
-            if current.returncode == 0:
+            current_head = self._head_commit_if_exists(repo)
+            if current_head is not None:
                 raise CandidateSnapshotError(
                     "root snapshot repository unexpectedly has a HEAD commit"
                 )
@@ -354,8 +883,7 @@ class CandidateGitStore:
         allowlist: tuple[str, ...],
     ) -> None:
         self._validate_status_paths(status, allowlist)
-        has_head = self._git(repo, "rev-parse", "--verify", "HEAD", check=False).returncode == 0
-        if has_head:
+        if self._head_commit_if_exists(repo) is not None:
             self._git(repo, "reset", "--hard", "HEAD")
         self._remove_allowed_worktree_files(repo, allowlist)
 
@@ -583,18 +1111,78 @@ class CandidateGitStore:
         return files, modes
 
     def _parent_commit(self, repo: Path, commit: str) -> str | None:
-        result = self._git(repo, "rev-parse", "--verify", f"{commit}^", check=False)
-        if result.returncode != 0:
+        output = self._git(repo, "rev-list", "--parents", "-n", "1", commit).stdout
+        fields = output.decode("ascii").strip().split()
+        if len(fields) == 1 and fields[0] == commit:
             return None
-        return result.stdout.decode("ascii").strip()
+        if len(fields) == 2 and fields[0] == commit:
+            return fields[1]
+        raise CandidateSnapshotError(
+            "Git returned an invalid candidate parent record",
+            operation="rev-list",
+            error_category="invalid_git_output",
+        )
+
+    def _head_commit_if_exists(self, repo: Path) -> str | None:
+        symbolic = self._git(repo, "symbolic-ref", "--quiet", "HEAD", check=False)
+        if symbolic.returncode == 0:
+            head_ref = symbolic.stdout.decode("ascii").strip()
+            return self._resolve_ref(repo, head_ref, required=False)
+        if symbolic.returncode != 1:
+            progress = self._active_progress.get()
+            if progress is not None:
+                progress.fail(
+                    progress.pending_stage or "head_verification",
+                    pending_stage="manual_reconciliation",
+                )
+            raise CandidateSnapshotError(
+                "candidate repository HEAD could not be verified",
+                operation="symbolic-ref",
+                error_category="git_command_failed",
+                exit_code=symbolic.returncode,
+                stderr=symbolic.stderr,
+            )
+        # A detached HEAD is valid only if it resolves to an actual commit.
+        return self._git(repo, "rev-parse", "--verify", "HEAD").stdout.decode("ascii").strip()
 
     def _resolve_ref(self, repo: Path, ref: str, *, required: bool) -> str | None:
-        result = self._git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}", check=False)
-        if result.returncode != 0:
+        result = self._git(repo, "show-ref", "--verify", "--quiet", ref, check=False)
+        if result.returncode == 1:
             if required:
-                raise CandidateSnapshotError("candidate Git reference is missing")
+                progress = self._active_progress.get()
+                if progress is not None:
+                    progress.fail("candidate_ref_lookup")
+                raise CandidateSnapshotError(
+                    "candidate Git reference is missing",
+                    operation="show-ref",
+                    error_category="candidate_ref_missing",
+                    exit_code=1,
+                )
             return None
-        return result.stdout.decode("ascii").strip()
+        if result.returncode != 0:
+            progress = self._active_progress.get()
+            if progress is not None:
+                progress.fail(
+                    progress.pending_stage or "candidate_ref_lookup",
+                    pending_stage="candidate_ref_reconciliation",
+                )
+            detail = _safe_git_stderr(result.stderr)
+            raise CandidateSnapshotError(
+                "candidate Git reference could not be verified",
+                operation="show-ref",
+                error_category="git_command_failed",
+                exit_code=result.returncode,
+                stderr=detail,
+            )
+        try:
+            return self._git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}").stdout.decode(
+                "ascii"
+            ).strip()
+        except CandidateSnapshotError:
+            progress = self._active_progress.get()
+            if progress is not None:
+                progress.candidate_ref_state = "unknown"
+            raise
 
     def _list_candidate_refs(self, repo: Path) -> tuple[str, ...]:
         raw = self._git(
@@ -638,6 +1226,10 @@ class CandidateGitStore:
         *arguments: str,
         check: bool = True,
     ) -> subprocess.CompletedProcess[bytes]:
+        operation = arguments[0] if arguments else "unknown"
+        progress = self._active_progress.get()
+        if progress is not None:
+            progress.operation = operation
         self._assert_disabled_hooks_directory()
         git_dir = repo / ".git"
         if git_dir.exists():
@@ -671,11 +1263,88 @@ class CandidateGitStore:
                 capture_output=True,
                 timeout=15,
             )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise CandidateSnapshotError("Git candidate snapshot operation failed") from exc
+        except subprocess.TimeoutExpired as exc:
+            self._record_git_failure(
+                operation,
+                "git_timeout",
+                side_effect_possible=operation in {"commit", "update-ref"},
+            )
+            raise CandidateSnapshotError(
+                "Git candidate snapshot command timed out "
+                f"(operation={operation}, error_category=git_timeout)",
+                operation=operation,
+                error_category="git_timeout",
+                stderr=exc.stderr,
+            ) from exc
+        except OSError as exc:
+            self._record_git_failure(operation, "git_start_failed", side_effect_possible=False)
+            raise CandidateSnapshotError(
+                "Git candidate snapshot command could not start "
+                f"(operation={operation}, error_category=git_start_failed)",
+                operation=operation,
+                error_category="git_start_failed",
+            ) from exc
         if check and result.returncode != 0:
-            raise CandidateSnapshotError("Git candidate snapshot operation was rejected")
+            self._record_git_failure(
+                operation,
+                "git_command_failed",
+                side_effect_possible=operation in {"commit", "update-ref"},
+            )
+            detail = _safe_git_stderr(result.stderr)
+            suffix = f", stderr={detail}" if detail else ""
+            raise CandidateSnapshotError(
+                "Git candidate snapshot command failed "
+                f"(operation={operation}, exit_code={result.returncode}, "
+                f"error_category=git_command_failed{suffix})",
+                operation=operation,
+                error_category="git_command_failed",
+                exit_code=result.returncode,
+                stderr=result.stderr,
+            )
+        if result.returncode == 0:
+            self._record_git_success(operation)
         return result
+
+    def _record_git_failure(
+        self,
+        operation: str,
+        category: str,
+        *,
+        side_effect_possible: bool,
+    ) -> None:
+        progress = self._active_progress.get()
+        if progress is None:
+            return
+        stage = progress.pending_stage or operation
+        if operation == "commit":
+            progress.git_commit_state = "unknown" if side_effect_possible else "failed"
+            pending = (
+                "commit_outcome_reconciliation"
+                if side_effect_possible
+                else "manual_reconciliation"
+            )
+        elif operation == "update-ref":
+            progress.candidate_ref_state = "unknown" if side_effect_possible else "failed"
+            pending = (
+                "candidate_ref_reconciliation"
+                if side_effect_possible
+                else "manual_reconciliation"
+            )
+        else:
+            pending = "manual_reconciliation"
+        progress.fail(stage, pending_stage=pending)
+
+    def _record_git_success(self, operation: str) -> None:
+        progress = self._active_progress.get()
+        if progress is None:
+            return
+        if operation == "commit":
+            progress.git_commit_state = "succeeded"
+            progress.complete("git_commit")
+            progress.pending_stage = "commit_id_resolution"
+        elif operation == "update-ref":
+            progress.candidate_ref_state = "succeeded"
+            progress.complete("candidate_ref_publication")
 
     def _assert_disabled_hooks_directory(self) -> None:
         _reject_reparse_components(self._hooks_path)
@@ -724,6 +1393,55 @@ def _git_environment() -> dict[str, str]:
         }
     )
     return environment
+
+
+def _safe_git_operation(operation: str) -> str:
+    if re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", operation):
+        return operation
+    return "unknown"
+
+
+def _safe_error_category(category: str) -> str:
+    if re.fullmatch(r"[a-z][a-z0-9_]{0,47}", category):
+        return category
+    return "snapshot_invariant"
+
+
+def _safe_git_stderr(stderr: bytes | str) -> str:
+    """Keep one bounded Git diagnostic line after redacting credentials and payloads."""
+    text = stderr.decode("utf-8", errors="replace") if isinstance(stderr, bytes) else stderr
+    text = "".join(
+        "\ufffd" if 0xD800 <= ord(character) <= 0xDFFF else character
+        for character in text
+    )
+    first_line = next((line.strip() for line in text.splitlines() if line.strip()), "")
+    safe = "".join(
+        character
+        for character in first_line
+        if character >= " " and character != "\x7f"
+    )
+    safe = re.sub(
+        r"(?i)(authorization\s*:\s*)(?:bearer|basic)\s+[^\s,;]+",
+        r"\1[REDACTED]",
+        safe,
+    )
+    safe = re.sub(
+        r"(?i)((?:[a-z0-9_]*(?:key|token|secret|password))\s*[:=]\s*)"
+        r"(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)",
+        r"\1[REDACTED]",
+        safe,
+    )
+    safe = re.sub(r"(?i)\bsk-[a-z0-9_-]{8,}\b", "[REDACTED]", safe)
+    safe = re.sub(r"(?i)(https?://)[^/@\s:]+:[^/@\s]+@", r"\1[REDACTED]@", safe)
+    if re.search(
+        r"(?i)(?:\bgate[_ -]?(?:private|tests?|cases?|answers?|scores?)\b|"
+        r"\bsealed[_ -]?(?:tests?|cases?|answers?)\b|"
+        r"\b(?:model|candidate)[_ -]?source(?:[_ -]?code)?\b|"
+        r"\bprompt[_ -]?content\b)",
+        safe,
+    ):
+        safe = "[REDACTED_UNTRUSTED_OUTPUT]"
+    return safe[:_MAX_DIAGNOSTIC_STDERR]
 
 
 def _reject_reparse_components(path: Path) -> None:

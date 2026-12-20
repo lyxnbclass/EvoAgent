@@ -1,0 +1,62 @@
+name: m6-date-parse-ppc-comparison
+strategy_id: ppc
+strategy_options:
+  probe_count: 2
+  regularization:
+    enabled: false
+    max_changed_files: 10
+    max_changed_lines: 500
+target_id: approved-coding-agent
+mutable_paths:
+  - target/prompts/agent.md
+dataset:
+  dataset_id: evoagent-coding-mini-v1
+  revision: date-parse-v1
+  tasks:
+    - task_id: date-parse-v1-train
+      role: train
+      input_digest: sha256:60700c183a433843d5cc429cd2a538f2ccc48a5c71a8701e087a789a5b59c3e7
+      expected_fixture_outcome: pass
+    - task_id: date-parse-v1-gate
+      role: gate
+      input_digest: sha256:6018f480f1461da3a47e4121e4ddffe489d78a529758b584e4dedb0bdcc054b2
+      expected_fixture_outcome: fail
+evaluation:
+  mode: REAL
+  baseline_protocol: model-generated-shared-context-v2
+  role: gate
+  model:
+    profile_id: deepseek-official-flash
+    model_id: deepseek-flash
+    provider_id: openai-compatible
+    provider_endpoint: https://api.deepseek.com/chat/completions
+    request_timeout_seconds: 15
+    settings:
+      temperature: 0.0
+      top_p: 1.0
+      max_output_tokens: 512
+  runtime:
+    runtime_id: docker-python
+    runtime_version: python-3.12
+    container_image: python:3.12-slim-bookworm
+    container_image_digest: sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df
+  evaluator:
+    evaluator_id: evoagent-date-parse
+    evaluator_version: date-parse-v1
+    metric_id: task-pass-rate
+    metric_version: "1"
+  task_limits:
+    max_wall_seconds: 30
+    max_tool_calls: 1
+    max_output_bytes: 100000
+  evaluation_seed: 101
+budgets:
+  max_generations: 1
+  max_attempts: 5
+  max_provider_requests: 4
+  max_wall_seconds: 120
+  max_tokens: 10240
+  unknown_token_policy: reserve
+  unknown_token_reserve: 1024
+run_seed: 20261120
+proposer_profile_id: deterministic-proposer-v1
