@@ -7,7 +7,7 @@ import os
 import re
 import subprocess
 import uuid
-from typing import Final
+from typing import Final, Literal
 from urllib.parse import urlsplit
 
 from pydantic import Field
@@ -16,6 +16,9 @@ from evoagent.core.contracts import ContractModel
 
 _IMAGE_REFERENCE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,254}$")
 _IMAGE_ID: Final[re.Pattern[str]] = re.compile(r"^sha256:[0-9a-f]{64}$")
+_CONTAINER_ID: Final[re.Pattern[str]] = re.compile(r"^[a-f0-9]{12,64}$")
+_EXECUTION_ID: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$")
+_JOB_CONTAINER_INVENTORY_TIMEOUT_SECONDS: Final[int] = 15
 _SAFE_FIXTURE: Final[str] = """
 import errno, json, os, socket
 
@@ -90,6 +93,72 @@ print(json.dumps({
 }))
 """.strip()
 
+_CODING_TASK_HARNESS: Final[str] = r'''
+import json, os, subprocess, sys, tempfile
+
+def emit(payload):
+    sys.__stdout__.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+
+try:
+    request = json.load(sys.stdin)
+    sys.stdin.close()
+    source = request["source"]
+    function_name = request["function_name"]
+    argument = request["argument"]
+    timeout_seconds = request["timeout_seconds"]
+    with tempfile.TemporaryDirectory(prefix="ea-task-") as directory:
+        module_path = os.path.join(directory, "solution.py")
+        with open(module_path, "w", encoding="utf-8") as stream:
+            stream.write(source)
+        child_script = r"""
+import contextlib, importlib.util, io, json, sys
+
+def emit(payload):
+    sys.__stdout__.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+
+try:
+    argument = json.load(sys.stdin)
+    sys.stdin.close()
+    module_path, function_name = sys.argv[1:3]
+    spec = importlib.util.spec_from_file_location("candidate_solution", module_path)
+    if spec is None or spec.loader is None:
+        raise ImportError
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    function = getattr(module, function_name)
+    with contextlib.redirect_stdout(io.StringIO()):
+        value = function(argument)
+    emit({"status": "returned", "value": value})
+except BaseException as exc:
+    emit({"status": "raised", "exception_type": type(exc).__name__})
+"""
+        try:
+            result = subprocess.run(
+                [sys.executable, "-I", "-c", child_script, module_path, function_name],
+                check=False,
+                shell=False,
+                input=json.dumps(argument, ensure_ascii=False).encode("utf-8"),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=timeout_seconds,
+                cwd=directory,
+                env={"PYTHONIOENCODING": "utf-8"},
+            )
+        except subprocess.TimeoutExpired:
+            emit({"status": "timeout"})
+        else:
+            if result.returncode != 0 or len(result.stdout) > 65_536:
+                emit({"status": "error"})
+            else:
+                response = json.loads(result.stdout.decode("utf-8", errors="strict"))
+                if response.get("status") not in ("returned", "raised"):
+                    emit({"status": "error"})
+                else:
+                    emit(response)
+except BaseException:
+    emit({"status": "error"})
+'''.strip()
+
 
 class SandboxLimits(ContractModel):
     memory_bytes: int = Field(default=134_217_728, strict=True, ge=16_777_216, le=536_870_912)
@@ -114,6 +183,12 @@ class SandboxSmokeReport(ContractModel):
     cpu_cores: float = Field(gt=0.0)
 
 
+class SandboxCallResult(ContractModel):
+    status: Literal["returned", "raised", "timeout", "error"]
+    value: object | None = None
+    exception_type: str | None = Field(default=None, max_length=80)
+
+
 class SandboxError(RuntimeError):
     """Sandbox fixture could not be safely executed or verified."""
 
@@ -126,6 +201,10 @@ class SandboxSmokeFailed(SandboxError):
     """The fixed container fixture failed an isolation check."""
 
 
+class SandboxExecutionFailed(SandboxError):
+    """A coding task could not be executed inside the verified container."""
+
+
 class DockerSandbox:
     """Run only a fixed harmless smoke fixture in a restricted container."""
 
@@ -135,19 +214,120 @@ class DockerSandbox:
         *,
         limits: SandboxLimits | None = None,
         docker_executable: str = "docker",
+        required_image_id: str | None = None,
     ) -> None:
         if not _IMAGE_REFERENCE.fullmatch(image_reference):
             raise ValueError("sandbox image reference contains unsupported characters")
         self.image_reference = image_reference
         self.limits = limits or SandboxLimits()
         self.docker_executable = docker_executable
+        if required_image_id is not None and not _IMAGE_ID.fullmatch(required_image_id):
+            raise ValueError("required sandbox image identity must be a SHA-256 digest")
+        self.required_image_id = required_image_id
+        self._experiment_id: str | None = None
+        self._job_id: str | None = None
+
+    def bind_execution_scope(self, experiment_id: str, job_id: str) -> None:
+        """Tag task containers so recovery can remove only this job's containers."""
+        if not _EXECUTION_ID.fullmatch(experiment_id) or not _EXECUTION_ID.fullmatch(job_id):
+            raise ValueError("sandbox execution scope contains an invalid identifier")
+        if self._experiment_id not in (None, experiment_id) or self._job_id not in (None, job_id):
+            raise SandboxError("sandbox execution scope cannot be rebound")
+        self._experiment_id = experiment_id
+        self._job_id = job_id
+
+    def cleanup_job_containers(self, experiment_id: str, job_id: str) -> None:
+        """Remove and verify only containers carrying this exact experiment/job label pair."""
+        if not _EXECUTION_ID.fullmatch(experiment_id) or not _EXECUTION_ID.fullmatch(job_id):
+            raise ValueError("sandbox cleanup scope contains an invalid identifier")
+        endpoint = self._require_local_docker_endpoint()
+        container_ids = self._list_job_containers(endpoint, experiment_id, job_id)
+        if container_ids:
+            try:
+                result = subprocess.run(
+                    [
+                        self.docker_executable,
+                        f"--host={endpoint}",
+                        "rm",
+                        "--force",
+                        *container_ids,
+                    ],
+                    check=False,
+                    shell=False,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=10,
+                    env=_docker_environment(),
+                )
+            except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+                raise DockerUnavailableError(
+                    "Docker job-container cleanup could not be verified"
+                ) from exc
+            if result.returncode != 0 and not _looks_like_engine_error(result.stderr):
+                raise SandboxSmokeFailed(
+                    "job-container cleanup failed and could not be verified"
+                )
+            if result.returncode != 0:
+                raise DockerUnavailableError(
+                    "Docker became unavailable during job-container cleanup"
+                )
+        if self._list_job_containers(endpoint, experiment_id, job_id):
+            raise SandboxSmokeFailed("job containers remain after scoped cleanup")
+
+    def _list_job_containers(
+        self,
+        endpoint: str,
+        experiment_id: str,
+        job_id: str,
+    ) -> tuple[str, ...]:
+        try:
+            result = subprocess.run(
+                [
+                    self.docker_executable,
+                    f"--host={endpoint}",
+                    "ps",
+                    "--all",
+                    "--quiet",
+                    f"--filter=label=evoagent.experiment_id={experiment_id}",
+                    f"--filter=label=evoagent.job_id={job_id}",
+                ],
+                check=False,
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=_JOB_CONTAINER_INVENTORY_TIMEOUT_SECONDS,
+                env=_docker_environment(),
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+            raise DockerUnavailableError(
+                "Docker job-container inventory could not be verified"
+            ) from exc
+        if result.returncode != 0:
+            if _looks_like_engine_error(result.stderr):
+                raise DockerUnavailableError("Docker engine is unavailable for job recovery")
+            raise SandboxSmokeFailed("Docker rejected the scoped job-container inventory")
+        try:
+            values = result.stdout.decode("ascii", errors="strict").splitlines()
+        except UnicodeDecodeError as exc:
+            raise SandboxSmokeFailed("Docker returned an invalid job-container identifier") from exc
+        container_ids = tuple(dict.fromkeys(values))
+        if any(not _CONTAINER_ID.fullmatch(value) for value in container_ids):
+            raise SandboxSmokeFailed("Docker returned an invalid job-container identifier")
+        return container_ids
 
     def smoke(self) -> SandboxSmokeReport:
         """Run the immutable fixture; never accepts commands or falls back to the host."""
         endpoint = self._require_local_docker_endpoint()
         image_id = self._resolve_local_image(endpoint)
+        self._verify_required_image(image_id)
         container_name = f"evoagent-smoke-{uuid.uuid4().hex}"
-        command = self._run_command(image_id, container_name, endpoint)
+        command = self._run_command(
+            image_id,
+            container_name,
+            endpoint,
+            experiment_id=self._experiment_id,
+            job_id=self._job_id,
+        )
         try:
             result = subprocess.run(
                 command,
@@ -185,6 +365,81 @@ class DockerSandbox:
             ) from exc
         self._verify_report(report)
         return report
+
+    def run_callable(
+        self,
+        *,
+        source: str,
+        function_name: str,
+        argument: object,
+        image_digest: str,
+        timeout_seconds: float,
+        max_payload_bytes: int = 100_000,
+    ) -> SandboxCallResult:
+        """Run a fixed callable without mounts, network, env secrets, or host fallback."""
+        if len(source.encode("utf-8")) > 100_000:
+            raise SandboxExecutionFailed("candidate source exceeds its byte limit")
+        if not function_name.isidentifier() or timeout_seconds <= 0:
+            raise ValueError("coding task callable or timeout is invalid")
+        if not _IMAGE_ID.fullmatch(image_digest):
+            raise ValueError("coding task runtime must be pinned to a SHA-256 image identity")
+        endpoint = self._require_local_docker_endpoint()
+        image_id = self._resolve_local_image(endpoint)
+        if image_id != image_digest:
+            raise DockerUnavailableError("local sandbox image differs from the frozen runtime")
+        self._verify_required_image(image_id)
+        container_name = f"evoagent-task-{uuid.uuid4().hex}"
+        command = self._task_command(
+            image_id,
+            container_name,
+            endpoint,
+            experiment_id=self._experiment_id,
+            job_id=self._job_id,
+        )
+        payload = json.dumps(
+            {
+                "source": source,
+                "function_name": function_name,
+                "argument": argument,
+                "timeout_seconds": min(timeout_seconds, self.limits.runtime_seconds),
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        if len(payload) > max_payload_bytes:
+            raise SandboxExecutionFailed("coding task payload exceeds its byte limit")
+        did_timeout = False
+        try:
+            result = subprocess.run(
+                command,
+                check=False,
+                shell=False,
+                input=payload,
+                capture_output=True,
+                timeout=min(timeout_seconds, self.limits.runtime_seconds) + 2,
+                env=_docker_environment(),
+            )
+        except FileNotFoundError as exc:
+            raise DockerUnavailableError("Docker executable is unavailable") from exc
+        except subprocess.TimeoutExpired:
+            did_timeout = True
+            result = None
+        finally:
+            self._remove_container(container_name, endpoint)
+        if did_timeout:
+            return SandboxCallResult(status="timeout")
+        assert result is not None
+        if result.returncode != 0:
+            if _looks_like_engine_error(result.stderr):
+                raise DockerUnavailableError("Docker engine became unavailable during a task")
+            raise SandboxExecutionFailed("restricted coding task container failed")
+        if len(result.stdout) > 65_536:
+            raise SandboxExecutionFailed("restricted coding task returned oversized output")
+        try:
+            response = json.loads(result.stdout.decode("utf-8", errors="strict"))
+            return SandboxCallResult.model_validate(response)
+        except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
+            raise SandboxExecutionFailed("restricted coding task returned invalid output") from exc
 
     def _resolve_local_image(self, endpoint: str | None = None) -> str:
         selected_endpoint = endpoint or self._require_local_docker_endpoint()
@@ -263,14 +518,25 @@ class DockerSandbox:
         except subprocess.TimeoutExpired as exc:
             raise DockerUnavailableError("Docker context inspection timed out") from exc
 
-    def _run_command(self, image_id: str, container_name: str, endpoint: str) -> list[str]:
-        return [
+    def _run_command(
+        self,
+        image_id: str,
+        container_name: str,
+        endpoint: str,
+        *,
+        experiment_id: str | None = None,
+        job_id: str | None = None,
+    ) -> list[str]:
+        command = [
             self.docker_executable,
             f"--host={endpoint}",
             "run",
             "--pull=never",
             "--rm",
             f"--name={container_name}",
+        ]
+        command.extend(_job_container_labels(experiment_id, job_id))
+        command.extend([
             "--network=none",
             # Docker uses a private PID namespace by default; `--pid=private` is invalid.
             "--ipc=private",
@@ -290,7 +556,53 @@ class DockerSandbox:
             "-I",
             "-c",
             _SAFE_FIXTURE,
+        ])
+        return command
+
+    def _task_command(
+        self,
+        image_id: str,
+        container_name: str,
+        endpoint: str,
+        *,
+        experiment_id: str | None = None,
+        job_id: str | None = None,
+    ) -> list[str]:
+        command = [
+            self.docker_executable,
+            f"--host={endpoint}",
+            "run",
+            "--pull=never",
+            "--rm",
+            "--interactive",
+            f"--name={container_name}",
         ]
+        command.extend(_job_container_labels(experiment_id, job_id))
+        command.extend([
+            "--network=none",
+            "--ipc=private",
+            "--user=65532:65532",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges:true",
+            f"--pids-limit={self.limits.pids}",
+            f"--memory={self.limits.memory_bytes}",
+            f"--memory-swap={self.limits.memory_bytes}",
+            f"--cpus={self.limits.cpu_cores:g}",
+            f"--tmpfs=/tmp:rw,noexec,nosuid,nodev,size={self.limits.tmpfs_bytes}",
+            "--ulimit=core=0:0",
+            "--ulimit=nofile=64:64",
+            "--entrypoint=python",
+            image_id,
+            "-I",
+            "-c",
+            _CODING_TASK_HARNESS,
+        ])
+        return command
+
+    def _verify_required_image(self, image_id: str) -> None:
+        if self.required_image_id is not None and image_id != self.required_image_id:
+            raise DockerUnavailableError("local sandbox image differs from the frozen runtime")
 
     def _verify_report(self, report: SandboxSmokeReport) -> None:
         if report.uid == 0:
@@ -320,19 +632,31 @@ class DockerSandbox:
                 check=False,
                 shell=False,
                 stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                capture_output=True,
                 timeout=5,
                 env=_docker_environment(),
             )
-        except FileNotFoundError:
-            return
+        except FileNotFoundError as exc:
+            # The run command may already have created a container before cleanup.
+            # If Docker vanished, absence of a cleanup command is not proof of removal.
+            raise DockerUnavailableError(
+                "Docker executable disappeared; container cleanup could not be verified"
+            ) from exc
         except subprocess.TimeoutExpired as exc:
-            raise SandboxSmokeFailed("container cleanup could not be verified") from exc
+            raise SandboxSmokeFailed(
+                "container cleanup timed out and could not be verified"
+            ) from exc
         except OSError as exc:
-            raise SandboxSmokeFailed("container cleanup could not be verified") from exc
-        if result.returncode != 0 and not _looks_like_missing_container(result.stderr):
-            raise SandboxSmokeFailed("container cleanup could not be verified")
+            raise DockerUnavailableError(
+                "Docker became unavailable; container cleanup could not be verified"
+            ) from exc
+        if result.returncode == 0 or _looks_like_missing_container(result.stderr or b""):
+            return
+        if _looks_like_engine_error(result.stderr or b""):
+            raise DockerUnavailableError(
+                "Docker engine became unavailable; container cleanup could not be verified"
+            )
+        raise SandboxSmokeFailed("container cleanup failed and could not be verified")
 
 
 def _looks_like_engine_error(stderr: bytes) -> bool:
@@ -348,6 +672,22 @@ def _looks_like_engine_error(stderr: bytes) -> bool:
             "the system cannot find the file specified",
         )
     )
+
+
+def _job_container_labels(
+    experiment_id: str | None,
+    job_id: str | None,
+) -> list[str]:
+    if (experiment_id is None) != (job_id is None):
+        raise ValueError("sandbox job labels require both experiment and job IDs")
+    if experiment_id is None or job_id is None:
+        return []
+    if not _EXECUTION_ID.fullmatch(experiment_id) or not _EXECUTION_ID.fullmatch(job_id):
+        raise ValueError("sandbox job labels contain an invalid identifier")
+    return [
+        f"--label=evoagent.experiment_id={experiment_id}",
+        f"--label=evoagent.job_id={job_id}",
+    ]
 
 
 def _looks_like_missing_container(stderr: bytes) -> bool:
