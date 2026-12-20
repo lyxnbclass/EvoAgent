@@ -15,6 +15,7 @@ const MODEL_PROFILE_ID = "deterministic-evaluator-v1";
 const DEFAULT_BUDGETS = {
   max_generations: 2,
   max_attempts: 10,
+  max_provider_requests: 1_000,
   max_wall_seconds: 300,
   max_tokens: 50_000,
   unknown_token_policy: "reserve",

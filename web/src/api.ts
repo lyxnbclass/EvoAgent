@@ -8,6 +8,7 @@ export type ScoreSummary = {
 
 export type UsageBucket = {
   attempts: number;
+  provider_requests: number;
   wall_seconds: number | null;
   input_tokens: number | null;
   output_tokens: number | null;
@@ -24,6 +25,7 @@ export type UsageSummary = UsageBucket & {
 export type Budget = {
   max_generations: number;
   max_attempts: number;
+  max_provider_requests: number;
   max_wall_seconds: number;
   max_tokens: number;
   unknown_token_policy: string;
@@ -186,6 +188,8 @@ export type TaskOutcome = {
   input_tokens: number | null;
   output_tokens: number | null;
   cost_usd: number | null;
+  tool_call_count?: number;
+  model_response_digest?: string | null;
   score: number;
 };
 

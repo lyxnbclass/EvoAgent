@@ -4,12 +4,12 @@ import type { ComparisonResponse, ExperimentDetail, ExperimentListResponse, Gene
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const score = { split: "gate", successes: 2, task_count: 2, score: 1, measurement_status: "measured" };
-const budget = { max_generations: 2, max_attempts: 10, max_wall_seconds: 300, max_tokens: 50_000, unknown_token_policy: "reserve", unknown_token_reserve: 1_024 };
+const budget = { max_generations: 2, max_attempts: 10, max_provider_requests: 1_000, max_wall_seconds: 300, max_tokens: 50_000, unknown_token_policy: "reserve", unknown_token_reserve: 1_024 };
 const usage = {
-  attempts: 2, wall_seconds: null, input_tokens: null, output_tokens: null, cost_usd: null,
+  attempts: 2, provider_requests: 0, wall_seconds: null, input_tokens: null, output_tokens: null, cost_usd: null,
   reserved_tokens: 1_024, tokens_accounted_for_budget: 1_024,
-  search: { attempts: 1, wall_seconds: null, input_tokens: null, output_tokens: null, cost_usd: null, reserved_tokens: 1_024 },
-  final_evaluation: { attempts: 1, wall_seconds: null, input_tokens: null, output_tokens: null, cost_usd: null, reserved_tokens: 0 },
+  search: { attempts: 1, provider_requests: 0, wall_seconds: null, input_tokens: null, output_tokens: null, cost_usd: null, reserved_tokens: 1_024 },
+  final_evaluation: { attempts: 1, provider_requests: 0, wall_seconds: null, input_tokens: null, output_tokens: null, cost_usd: null, reserved_tokens: 0 },
 };
 const experiments: ExperimentListResponse = {
   page: 1, page_size: 100, total: 4,

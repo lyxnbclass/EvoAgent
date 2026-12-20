@@ -350,9 +350,21 @@ class DashboardReadService:
                 details={"modes": sorted(modes)},
             )
         contracts = tuple(
-            build_frozen_evaluation_contract(item.config) for item in checkpoints
+            build_frozen_evaluation_contract(
+                item.config,
+                evaluation_identity=item.evaluation_identity,
+            )
+            for item in checkpoints
         )
-        computed_keys = tuple(score_comparability_key(contract) for contract in contracts)
+        computed_keys = tuple(
+            item.comparability_key
+            if (
+                item.config.evaluation.baseline_protocol.uses_shared_public_context
+                and item.evaluation_identity is None
+            )
+            else score_comparability_key(contract)
+            for item, contract in zip(checkpoints, contracts, strict=True)
+        )
         if any(
             key != checkpoint.comparability_key
             for key, checkpoint in zip(computed_keys, checkpoints, strict=True)
@@ -454,9 +466,18 @@ class DashboardReadService:
                 "experiment was not found",
                 status_code=404,
             ) from exc
-        expected_key = score_comparability_key(
-            build_frozen_evaluation_contract(checkpoint.config)
-        )
+        if (
+            checkpoint.config.evaluation.baseline_protocol.uses_shared_public_context
+            and checkpoint.evaluation_identity is None
+        ):
+            expected_key = checkpoint.comparability_key
+        else:
+            expected_key = score_comparability_key(
+                build_frozen_evaluation_contract(
+                    checkpoint.config,
+                    evaluation_identity=checkpoint.evaluation_identity,
+                )
+            )
         if expected_key != checkpoint.comparability_key:
             raise StoreIntegrityError("persisted score comparability key does not match its config")
         return checkpoint
@@ -509,7 +530,9 @@ class DashboardReadService:
 
     def _usage(self, checkpoint: ExperimentCheckpoint) -> UsageSummary:
         run_usage = summarize_usage(
-            self.store.list_attempts(checkpoint.experiment_id), checkpoint.config
+            self.store.list_attempts(checkpoint.experiment_id),
+            checkpoint.config,
+            self.store.list_provider_requests(checkpoint.experiment_id),
         )
         input_tokens = _sum_int_optional(
             run_usage.search.input_tokens, run_usage.final_evaluation.input_tokens
@@ -523,6 +546,7 @@ class DashboardReadService:
         reserves = run_usage.search.reserved_tokens + run_usage.final_evaluation.reserved_tokens
         return UsageSummary(
             attempts=run_usage.attempts,
+            provider_requests=run_usage.provider_requests,
             wall_seconds=run_usage.wall_seconds,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
@@ -539,6 +563,7 @@ class DashboardReadService:
         return BudgetView(
             max_generations=budgets.max_generations,
             max_attempts=budgets.max_attempts,
+            max_provider_requests=budgets.max_provider_requests,
             max_wall_seconds=budgets.max_wall_seconds,
             max_tokens=budgets.max_tokens,
             unknown_token_policy=budgets.unknown_token_policy.value,
@@ -573,6 +598,8 @@ class DashboardReadService:
                 input_tokens=result.input_tokens,
                 output_tokens=result.output_tokens,
                 cost_usd=result.cost_usd,
+                tool_call_count=result.tool_call_count,
+                model_response_digest=result.model_response_digest,
                 score=score,
             )
             for result in evaluation.task_results
@@ -607,6 +634,8 @@ class DashboardReadService:
                         input_tokens=result.input_tokens,
                         output_tokens=result.output_tokens,
                         cost_usd=result.cost_usd,
+                        tool_call_count=result.tool_call_count,
+                        model_response_digest=result.model_response_digest,
                         score=probe.score,
                     )
                 )
@@ -705,6 +734,7 @@ def _sum_float_optional(left: float | None, right: float | None) -> float | None
 def _usage_bucket(bucket: UsageBucket) -> UsageBucketView:
     return UsageBucketView(
         attempts=bucket.attempts,
+        provider_requests=bucket.provider_requests,
         wall_seconds=bucket.wall_seconds,
         input_tokens=bucket.input_tokens,
         output_tokens=bucket.output_tokens,
