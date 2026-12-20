@@ -8,7 +8,7 @@ import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from time import monotonic
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from evoagent.analysis import analyze_training_feedback, classify_task_failure
 from evoagent.core.budgets import (
@@ -21,12 +21,16 @@ from evoagent.core.config import (
     build_run_manifest,
 )
 from evoagent.core.contracts import (
+    BaselineProtocol,
     CandidateStatus,
     CertifiedEvaluation,
     EvaluationAttempt,
+    EvaluationMode,
     EvaluationRole,
     ExperimentDefinition,
     PPCOptions,
+    ProviderFailureCategory,
+    ProviderRequestStatus,
     StrategyId,
     TaskFixture,
     TaskResult,
@@ -59,19 +63,32 @@ from evoagent.core.mutation import (
     default_candidate_file_path,
     validate_candidate_changes,
 )
+from evoagent.evaluation.coding_benchmark import CodingBenchmarkEvaluator
 from evoagent.evaluation.execution import EvaluationDeadlineExceeded, EvaluatorProcessRunner
 from evoagent.evaluation.fake import (
     DeterministicFixtureEvaluator,
     EvaluationExecutionError,
     score_task_results,
 )
+from evoagent.evaluation.receipts import certified_receipt_digest
+from evoagent.evaluation.scorer_identity import (
+    build_evaluation_identity,
+    verify_current_evaluation_identity,
+)
 from evoagent.evaluation.splits import FrozenDatasetSplits
-from evoagent.storage.candidate_git import CandidateGitStore
+from evoagent.storage.candidate_git import (
+    CandidateGitStore,
+    CandidateSnapshotError,
+    SnapshotState,
+)
+from evoagent.storage.source_bundle import SourceBundleStore
 from evoagent.storage.sqlite_store import (
     CandidateRecord,
     ExperimentCheckpoint,
     JobLease,
     JobLeaseLostError,
+    ProviderRequestLimitExceeded,
+    ProviderTokenBudgetExceeded,
     SQLiteStore,
     StoredCertification,
     StoreIntegrityError,
@@ -83,9 +100,30 @@ from evoagent.strategies.ppc import PPCStrategy
 class EvolutionEngineError(RuntimeError):
     """An evolution run could not continue safely."""
 
+    def __init__(self, message: str, *, diagnostic_record: str | None = None) -> None:
+        super().__init__(message)
+        self.diagnostic_record = diagnostic_record
+
+
+class EvaluationIdentityUnavailableError(EvolutionEngineError):
+    """A new REAL run has no immutable evaluation identity to execute against."""
+
+    def __init__(self, phase: str) -> None:
+        super().__init__(
+            "new REAL execution requires a frozen evaluation identity",
+            diagnostic_record=(
+                "evaluation_identity_status=missing;category=stored_identity_missing;"
+                f"phase={phase};recovery=manual_reconciliation"
+            ),
+        )
+
 
 class UnsupportedStrategyError(EvolutionEngineError):
     """The configured strategy does not match an implemented strategy path."""
+
+
+class RealModeDisabledError(EvolutionEngineError):
+    """A REAL experiment was submitted while the live-evaluation gate is closed."""
 
 
 class AttemptBudgetExceeded(EvolutionEngineError):
@@ -98,6 +136,89 @@ class SimulatedInterruption(EvolutionEngineError):
 
 class CooperativeCancellation(EvolutionEngineError):
     """Raised when a durable job is cancelled between persisted engine stages."""
+
+
+class _SQLiteProviderRequestTracker:
+    """Tie evaluator request callbacks to one durable attempt without exposing secrets."""
+
+    def __init__(
+        self,
+        store: SQLiteStore,
+        experiment_id: str,
+        candidate_id: str,
+        attempt_id: str,
+    ) -> None:
+        self.store = store
+        self.experiment_id = experiment_id
+        self.candidate_id = candidate_id
+        self.attempt_id = attempt_id
+
+    def reserve(
+        self,
+        task_id: str,
+        role: EvaluationRole,
+        *,
+        input_token_reserve: int,
+        output_token_limit: int,
+    ) -> str:
+        try:
+            return self.store.reserve_provider_request(
+                self.experiment_id,
+                self.candidate_id,
+                self.attempt_id,
+                task_id,
+                role,
+                input_token_reserve=input_token_reserve,
+                output_token_limit=output_token_limit,
+            )
+        except ProviderRequestLimitExceeded as exc:
+            raise EvaluationExecutionError(
+                "provider request budget is exhausted",
+                retryable=False,
+                diagnostic_record="provider_request_status=budget_exhausted",
+            ) from exc
+        except ProviderTokenBudgetExceeded as exc:
+            raise EvaluationExecutionError(
+                "provider request cannot fit the remaining token reserve",
+                retryable=False,
+                diagnostic_record="provider_token_budget_status=preflight_rejected",
+            ) from exc
+
+    def mark_dispatched(self, request_id: str) -> None:
+        self.store.mark_provider_request_dispatched(request_id)
+
+    def settle(
+        self,
+        request_id: str,
+        *,
+        status: ProviderRequestStatus,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        failure_category: ProviderFailureCategory | None = None,
+        http_status: int | None = None,
+        outcome_unknown: bool = False,
+    ) -> None:
+        self.store.settle_provider_request(
+            request_id,
+            status=status,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            failure_category=failure_category,
+            http_status=http_status,
+            outcome_unknown=outcome_unknown,
+        )
+
+
+def _diagnostic_record(exc: BaseException) -> str | None:
+    value = getattr(exc, "diagnostic_record", None)
+    return value if isinstance(value, str) and value else None
+
+
+def _public_failure_reason(exc: BaseException) -> str:
+    safe_reason = getattr(exc, "safe_status_reason", None)
+    if isinstance(safe_reason, str) and safe_reason:
+        return safe_reason
+    return _diagnostic_record(exc) or type(exc).__name__
 
 
 def _candidate_repository_root_for_database(database_path: Path) -> Path:
@@ -139,12 +260,14 @@ class EvolutionEngine:
         store: SQLiteStore,
         *,
         strategy: OptimizationStrategy | None = None,
-        evaluator: DeterministicFixtureEvaluator | None = None,
+        evaluator: DeterministicFixtureEvaluator | CodingBenchmarkEvaluator | None = None,
         candidate_repository_root: str | Path | None = None,
+        allow_real: bool = False,
     ) -> None:
         self.store = store
         self.strategy = strategy
         self.evaluator = evaluator or DeterministicFixtureEvaluator()
+        self.allow_real = allow_real
         self._evaluation_runner: EvaluatorProcessRunner | None = None
         self._temporary_candidate_root: tempfile.TemporaryDirectory[str] | None = None
         if candidate_repository_root is not None:
@@ -160,11 +283,41 @@ class EvolutionEngine:
 
     def create_experiment(self, config: ExperimentDefinition) -> str:
         self._require_supported_strategy(config)
-        manifest = build_run_manifest(config)
+        if config.evaluation.mode is EvaluationMode.REAL and (
+            config.evaluation.baseline_protocol
+            is not BaselineProtocol.MODEL_GENERATED_SHARED_CONTEXT
+        ):
+            raise ValueError("new REAL experiments require the v2 shared-context protocol")
+        if config.evaluation.mode is EvaluationMode.DEMO and (
+            config.evaluation.baseline_protocol is not BaselineProtocol.REFERENCE
+        ):
+            raise ValueError("DEMO experiments use the deterministic reference baseline")
+        if (
+            config.evaluation.mode is EvaluationMode.REAL
+            and config.evaluation.runtime.container_image_digest is None
+        ):
+            raise ValueError("REAL experiments must freeze a local Docker image digest")
+        evaluation_identity = None
+        if config.evaluation.mode is EvaluationMode.REAL:
+            if self.store.database_path is None:
+                raise EvaluationIdentityUnavailableError("engine_experiment_creation")
+            source_root = Path(__file__).resolve().parents[2]
+            source_bundle = SourceBundleStore.for_database(
+                self.store.database_path
+            ).build_and_publish(source_root)
+            evaluation_identity = build_evaluation_identity(
+                config,
+                source_bundle=source_bundle,
+            )
+        if config.evaluation.mode is EvaluationMode.REAL and evaluation_identity is None:
+            raise EvaluationIdentityUnavailableError("engine_experiment_creation")
+        manifest = build_run_manifest(config, evaluation_identity)
         return self.store.create_experiment(
             config,
             run_manifest_hash(manifest),
             score_comparability_key(manifest.evaluation_contract),
+            evaluation_identity=evaluation_identity,
+            run_manifest=manifest if evaluation_identity is not None else None,
         )
 
     def run(
@@ -181,6 +334,90 @@ class EvolutionEngine:
             raise ValueError("interrupt_after_certifications must be positive")
         try:
             with self.store.enforce_job_lease(lease):
+                try:
+                    checkpoint = self.store.get_experiment(experiment_id)
+                    if checkpoint.config.evaluation.mode is EvaluationMode.REAL:
+                        if not self.allow_real:
+                            raise RealModeDisabledError(
+                                "REAL evaluation is disabled; explicit opt-in is required"
+                            )
+                        if (
+                            checkpoint.config.evaluation.baseline_protocol
+                            is not BaselineProtocol.MODEL_GENERATED_SHARED_CONTEXT
+                        ):
+                            raise EvaluationIdentityUnavailableError(
+                                "unsupported_baseline_protocol"
+                            )
+                        self._verify_experiment_identity(checkpoint, "engine_preflight")
+                        frozen_identity = checkpoint.evaluation_identity
+                        if frozen_identity is None:
+                            raise EvaluationIdentityUnavailableError("engine_preflight")
+                        if (
+                            frozen_identity.manifest_version
+                            != "evoagent-evaluation-identity-v4"
+                            or checkpoint.run_manifest is None
+                            or checkpoint.run_manifest.manifest_version != 5
+                        ):
+                            raise EvaluationIdentityUnavailableError("unsupported_identity_version")
+                        self.store.recover_running_attempts(experiment_id)
+                        if isinstance(self.evaluator, CodingBenchmarkEvaluator):
+                            self.evaluator.bind_evaluation_identity(
+                                frozen_identity,
+                                identity_validator=lambda phase: verify_current_evaluation_identity(
+                                    checkpoint.config,
+                                    frozen_identity,
+                                    phase=phase,
+                                ),
+                            )
+                        if self.store.has_outcome_unknown_provider_requests(experiment_id):
+                            raise AttemptBudgetExceeded(
+                                "a provider request has an unknown outcome; resume is blocked "
+                                "pending manual reconciliation",
+                                diagnostic_record=(
+                                    "provider_request_status=outcome_unknown; "
+                                    "safe_resume_blocked"
+                                ),
+                            )
+                        if self.store.has_dispatched_requests_on_failed_attempts(
+                            experiment_id
+                        ):
+                            raise AttemptBudgetExceeded(
+                                "a stopped attempt already dispatched a provider request; "
+                                "resume is blocked pending manual reconciliation",
+                                diagnostic_record=(
+                                    "provider_request_status=dispatch_result_persisted; "
+                                    "safe_resume_blocked"
+                                ),
+                            )
+                        if not isinstance(self.evaluator, CodingBenchmarkEvaluator):
+                            raise UnsupportedStrategyError(
+                                "REAL experiments require the pinned coding evaluator"
+                            )
+                        if (
+                            self.evaluator.baseline_protocol
+                            is not checkpoint.config.evaluation.baseline_protocol
+                        ):
+                            raise UnsupportedStrategyError(
+                                "REAL evaluator baseline protocol differs from the frozen config"
+                            )
+                        self.evaluator.validate_ready(checkpoint.config.dataset.tasks)
+                    elif isinstance(self.evaluator, CodingBenchmarkEvaluator):
+                        raise UnsupportedStrategyError(
+                            "coding evaluator cannot run a DEMO experiment"
+                        )
+                except Exception as exc:
+                    diagnostic_record = _diagnostic_record(exc)
+                    checkpoint = self.store.get_experiment(experiment_id)
+                    if (
+                        diagnostic_record is not None
+                        and checkpoint.state
+                        not in {EvolutionState.COMPLETED, EvolutionState.FAILED}
+                    ):
+                        self.store.fail_experiment(
+                            experiment_id,
+                            _public_failure_reason(exc),
+                        )
+                    raise
                 return self._run_with_error_handling(
                     experiment_id,
                     interrupt_after_certifications,
@@ -232,7 +469,7 @@ class EvolutionEngine:
             if checkpoint.state not in {EvolutionState.COMPLETED, EvolutionState.FAILED}:
                 self.store.fail_experiment(
                     experiment_id,
-                    type(exc).__name__,
+                    _public_failure_reason(exc),
                 )
             raise
 
@@ -327,6 +564,32 @@ class EvolutionEngine:
             raise StoreIntegrityError(f"unexpected resumable state: {state.value}")
         return 0
 
+    @staticmethod
+    def _verify_experiment_identity(
+        checkpoint: ExperimentCheckpoint,
+        phase: str,
+    ) -> None:
+        if checkpoint.config.evaluation.mode is not EvaluationMode.REAL:
+            return
+        if (
+            checkpoint.config.evaluation.baseline_protocol
+            is not BaselineProtocol.MODEL_GENERATED_SHARED_CONTEXT
+        ):
+            raise UnsupportedStrategyError(
+                "legacy REAL experiments are read-only",
+                diagnostic_record=(
+                    "evaluation_protocol_status=legacy_read_only;"
+                    f"phase={phase};recovery=manual_reconciliation"
+                ),
+            )
+        if checkpoint.evaluation_identity is None:
+            raise EvaluationIdentityUnavailableError(phase)
+        verify_current_evaluation_identity(
+            checkpoint.config,
+            checkpoint.evaluation_identity,
+            phase=phase,
+        )
+
     def _process_baseline(
         self,
         checkpoint: ExperimentCheckpoint,
@@ -395,12 +658,14 @@ class EvolutionEngine:
         candidates = self.store.list_candidates(experiment_id)
         attempts = self.store.list_attempts(experiment_id)
         certifications = self.store.list_certifications(experiment_id)
-        usage = summarize_usage(attempts, checkpoint.config)
+        provider_requests = self.store.list_provider_requests(experiment_id)
+        usage = summarize_usage(attempts, checkpoint.config, provider_requests)
         return {
             "experiment": checkpoint,
             "candidates": candidates,
             "attempts": attempts,
             "certifications": certifications,
+            "provider_requests": provider_requests,
             "usage": usage,
         }
 
@@ -414,15 +679,20 @@ class EvolutionEngine:
             FixtureBehavior.BASELINE,
         )
         created = 0
-        for role in (EvaluationRole.TRAIN, EvaluationRole.GATE):
-            certification, was_created = self._certify(
-                checkpoint,
-                baseline,
-                role,
-            )
-            created += int(was_created)
-            if role is EvaluationRole.GATE:
-                self.store.save_candidate_score(baseline_id, certification.score)
+        train_certification, was_created = self._certify(
+            checkpoint,
+            baseline,
+            EvaluationRole.TRAIN,
+        )
+        created += int(was_created)
+        gate_certification, was_created = self._certify(
+            checkpoint,
+            baseline,
+            EvaluationRole.GATE,
+            baseline_source_results=train_certification.evaluation.task_results,
+        )
+        created += int(was_created)
+        self.store.save_candidate_score(baseline_id, gate_certification.score)
         self.store.save_baseline_frontier(checkpoint.experiment_id, baseline_id)
         self._transition(
             checkpoint,
@@ -1018,7 +1288,7 @@ class EvolutionEngine:
                         candidate_id=candidate.candidate_id,
                         status=CandidateStatus.REJECTED,
                         score=candidate.score,
-                        reason="a higher-scoring candidate was selected for the single frontier",
+                        reason="another candidate was selected for the single frontier",
                     )
                 )
             else:
@@ -1124,7 +1394,41 @@ class EvolutionEngine:
             diff_digest=snapshot.diff_digest,
             changed_paths=snapshot.changed_paths,
         )
-        self.store.save_candidate_git_snapshot(checkpoint.experiment_id, git_record)
+        try:
+            self.store.save_candidate_git_snapshot(checkpoint.experiment_id, git_record)
+        except JobLeaseLostError:
+            raise
+        except Exception as exc:
+            persisted_snapshot = None
+            snapshot_state: SnapshotState = "unknown"
+            try:
+                persisted_snapshot = self.store.get_candidate_git_snapshot(candidate.candidate_id)
+            except Exception:
+                # A failed read cannot prove whether SQLite committed the row.
+                snapshot_state = "unknown"
+            else:
+                if persisted_snapshot == git_record:
+                    snapshot_state = "succeeded"
+                elif persisted_snapshot is None:
+                    snapshot_state = "failed"
+            if persisted_snapshot == git_record:
+                return candidate
+            raise CandidateSnapshotError(
+                "candidate Git commit and ref were published but "
+                "SQLite snapshot registration did not complete consistently",
+                operation="sqlite-snapshot-insert",
+                error_category=(
+                    "snapshot_persistence_failed"
+                    if snapshot_state == "failed"
+                    else "snapshot_persistence_unknown"
+                ),
+                completed_stage="snapshot_verification",
+                failed_stage="sqlite_registration",
+                pending_stage="manual_reconciliation",
+                git_commit_state="succeeded",
+                candidate_ref_state="succeeded",
+                sqlite_snapshot_state=snapshot_state,
+            ) from exc
         return candidate
 
     def _certify(
@@ -1132,12 +1436,19 @@ class EvolutionEngine:
         checkpoint: ExperimentCheckpoint,
         candidate: CandidateVersion,
         role: EvaluationRole,
+        *,
+        baseline_source_results: tuple[TaskResult, ...] = (),
     ) -> tuple[StoredCertification, bool]:
+        self._verify_experiment_identity(checkpoint, "certification_start")
         candidate = self._ensure_candidate_snapshot(checkpoint, candidate)
         tasks = self._tasks_for_role(checkpoint.config, role)
         if not tasks:
             raise EvolutionEngineError(f"no {role.value} fixture tasks are configured")
-        contract = build_frozen_evaluation_contract(checkpoint.config, role=role)
+        contract = build_frozen_evaluation_contract(
+            checkpoint.config,
+            role=role,
+            evaluation_identity=checkpoint.evaluation_identity,
+        )
         contract_digest = canonical_sha256(contract)
         evaluation_key = self._evaluation_key(checkpoint, candidate, role)
         existing = self.store.find_certification(evaluation_key)
@@ -1148,16 +1459,31 @@ class EvolutionEngine:
         if attempt is not None:
             self._ensure_completed_attempt_within_budget(checkpoint)
         while attempt is None:
-            attempt = self._execute_attempt(checkpoint, candidate, tasks, role)
+            attempt = self._execute_attempt(
+                checkpoint,
+                candidate,
+                tasks,
+                role,
+                baseline_source_results=baseline_source_results,
+            )
 
         score = score_task_results(attempt.task_results)
-        receipt_digest = canonical_sha256(
-            {
-                "receipt_version": 1,
-                "evaluation_key": evaluation_key,
-                "task_results": [result.model_dump(mode="json") for result in attempt.task_results],
-                "score": score,
-            }
+        self._verify_experiment_identity(checkpoint, "certification_receipt")
+        receipt_version: Literal[1, 2, 3, 4] = 1
+        if checkpoint.evaluation_identity is not None:
+            receipt_version = (
+                4
+                if checkpoint.evaluation_identity.manifest_version
+                == "evoagent-evaluation-identity-v4"
+                else 3
+            )
+        evaluation_identity = checkpoint.evaluation_identity if receipt_version in {3, 4} else None
+        receipt_digest = certified_receipt_digest(
+            receipt_version=receipt_version,
+            evaluation_key=evaluation_key,
+            task_results=attempt.task_results,
+            score=score,
+            evaluation_identity=evaluation_identity,
         )
         evaluation = CertifiedEvaluation(
             evaluation_key=evaluation_key,
@@ -1165,6 +1491,8 @@ class EvolutionEngine:
             role=role,
             task_results=attempt.task_results,
             receipt_digest=receipt_digest,
+            receipt_version=receipt_version,
+            evaluation_identity=evaluation_identity,
         )
         return self.store.insert_certification(
             checkpoint.experiment_id,
@@ -1228,7 +1556,11 @@ class EvolutionEngine:
         candidate: CandidateVersion,
         role: EvaluationRole,
     ) -> str:
-        contract = build_frozen_evaluation_contract(checkpoint.config, role=role)
+        contract = build_frozen_evaluation_contract(
+            checkpoint.config,
+            role=role,
+            evaluation_identity=checkpoint.evaluation_identity,
+        )
         return canonical_sha256(
             {
                 "evaluation_key_version": 1,
@@ -1243,20 +1575,42 @@ class EvolutionEngine:
     def _ensure_attempt_budget(
         self,
         checkpoint: ExperimentCheckpoint,
+        candidate: CandidateVersion,
         tasks: tuple[TaskFixture, ...],
         role: EvaluationRole,
     ) -> float:
         usage = summarize_usage(
             self.store.list_attempts(checkpoint.experiment_id),
             checkpoint.config,
+            self.store.list_provider_requests(checkpoint.experiment_id),
         )
-        reason = budget_stop_reason(usage, checkpoint.config.budgets, before_attempt=True)
+        baseline_gate_reuses_train_output = (
+            candidate.generation == 0
+            and role is EvaluationRole.GATE
+            and checkpoint.config.evaluation.mode is EvaluationMode.REAL
+            and checkpoint.config.evaluation.baseline_protocol.is_model_generated
+        )
+        planned_provider_requests = (
+            len(tasks)
+            if isinstance(self.evaluator, CodingBenchmarkEvaluator)
+            and checkpoint.config.evaluation.mode is EvaluationMode.REAL
+            and not baseline_gate_reuses_train_output
+            else 0
+        )
+        reason = budget_stop_reason(
+            usage,
+            checkpoint.config.budgets,
+            before_attempt=True,
+            planned_provider_requests=planned_provider_requests,
+        )
         if reason is not None:
             raise AttemptBudgetExceeded(reason)
         planned_tokens = self.evaluator.token_usage_upper_bound(tasks, role)
         if planned_tokens is not None and (type(planned_tokens) is not int or planned_tokens < 0):
             raise AttemptBudgetExceeded("evaluator returned an invalid token usage upper bound")
-        if checkpoint.config.budgets.unknown_token_policy is UnknownTokenPolicy.STOP:
+        if baseline_gate_reuses_train_output:
+            next_attempt_tokens = 0
+        elif checkpoint.config.budgets.unknown_token_policy is UnknownTokenPolicy.STOP:
             if planned_tokens is None:
                 raise AttemptBudgetExceeded(
                     "token usage upper bound is unavailable; stopped by "
@@ -1283,12 +1637,18 @@ class EvolutionEngine:
         candidate: CandidateVersion,
         tasks: tuple[TaskFixture, ...],
         role: EvaluationRole,
+        *,
+        baseline_source_results: tuple[TaskResult, ...] = (),
     ) -> EvaluationAttempt:
         while True:
-            self._ensure_attempt_budget(checkpoint, tasks, role)
-            if self._evaluation_runner is None:
+            self._verify_experiment_identity(checkpoint, f"attempt_{role.value}_start")
+            self._ensure_attempt_budget(checkpoint, candidate, tasks, role)
+            if (
+                not isinstance(self.evaluator, CodingBenchmarkEvaluator)
+                and self._evaluation_runner is None
+            ):
                 self._evaluation_runner = EvaluatorProcessRunner(self.evaluator)
-            remaining = self._ensure_attempt_budget(checkpoint, tasks, role)
+            remaining = self._ensure_attempt_budget(checkpoint, candidate, tasks, role)
             deadline = monotonic() + remaining
             evaluation_key = self._evaluation_key(checkpoint, candidate, role)
             pending = self.store.create_attempt(
@@ -1298,34 +1658,84 @@ class EvolutionEngine:
                 role,
             )
             try:
-                if self._evaluation_runner is None:
-                    raise StoreIntegrityError("evaluation worker was not initialized")
-                results = self._evaluation_runner.evaluate(candidate, tasks, role, deadline)
-                self.evaluator = self._evaluation_runner.evaluator
+                if isinstance(self.evaluator, CodingBenchmarkEvaluator):
+                    request_tracker = _SQLiteProviderRequestTracker(
+                        self.store,
+                        checkpoint.experiment_id,
+                        candidate.candidate_id,
+                        pending.attempt_id,
+                    )
+                    results = self.evaluator.evaluate_with_deadline(
+                        candidate,
+                        tasks,
+                        role,
+                        deadline,
+                        experiment_id=checkpoint.experiment_id,
+                        attempt_id=pending.attempt_id,
+                        request_tracker=request_tracker,
+                        baseline_source_results=(
+                            baseline_source_results
+                            if candidate.generation == 0 and role is EvaluationRole.GATE
+                            else ()
+                        ),
+                    )
+                else:
+                    if self._evaluation_runner is None:
+                        raise StoreIntegrityError("evaluation worker was not initialized")
+                    results = self._evaluation_runner.evaluate(candidate, tasks, role, deadline)
+                    self.evaluator = self._evaluation_runner.evaluator
                 self._validate_task_results(tasks, results, role)
             except EvaluationDeadlineExceeded as exc:
                 self.store.fail_attempt(pending.attempt_id, "wall-time deadline exceeded")
                 raise AttemptBudgetExceeded(
                     "max_wall_seconds exhausted; evaluator worker was terminated and reaped"
                 ) from exc
-            except EvaluationExecutionError:
+            except EvaluationExecutionError as exc:
+                if self._evaluation_runner is not None:
+                    self.evaluator = self._evaluation_runner.evaluator
+                attempt_error = (
+                    exc.diagnostic_record or "retryable deterministic evaluator failure"
+                )
+                self.store.fail_attempt(
+                    pending.attempt_id,
+                    attempt_error,
+                )
+                if not exc.retryable:
+                    message = "non-retryable evaluator failure"
+                    if exc.diagnostic_record is not None:
+                        message = f"{message}; {exc.diagnostic_record}"
+                    raise AttemptBudgetExceeded(
+                        message,
+                        diagnostic_record=exc.diagnostic_record,
+                    ) from None
+                if self.store.count_provider_requests_for_attempt(pending.attempt_id) > 0:
+                    message = (
+                        "evaluation failed after a provider request; model calls are not retried"
+                    )
+                    if exc.diagnostic_record is not None:
+                        message = f"{message}; {exc.diagnostic_record}"
+                    raise AttemptBudgetExceeded(
+                        message,
+                        diagnostic_record=exc.diagnostic_record,
+                    ) from None
+                if self.store.count_attempts(checkpoint.experiment_id) >= (
+                    checkpoint.config.budgets.max_attempts
+                ):
+                    message = "evaluation failed and max_attempts leaves no retry slot"
+                    if exc.diagnostic_record is not None:
+                        message = f"{message}; {exc.diagnostic_record}"
+                    raise AttemptBudgetExceeded(
+                        message,
+                        diagnostic_record=exc.diagnostic_record,
+                    ) from None
+                continue
+            except Exception as exc:
                 if self._evaluation_runner is not None:
                     self.evaluator = self._evaluation_runner.evaluator
                 self.store.fail_attempt(
                     pending.attempt_id,
-                    "retryable deterministic evaluator failure",
+                    _diagnostic_record(exc) or "invalid or failed evaluator result",
                 )
-                if self.store.count_attempts(checkpoint.experiment_id) >= (
-                    checkpoint.config.budgets.max_attempts
-                ):
-                    raise AttemptBudgetExceeded(
-                        "evaluation failed and max_attempts leaves no retry slot"
-                    ) from None
-                continue
-            except Exception:
-                if self._evaluation_runner is not None:
-                    self.evaluator = self._evaluation_runner.evaluator
-                self.store.fail_attempt(pending.attempt_id, "invalid or failed evaluator result")
                 raise
             return self._complete_attempt(checkpoint, pending.attempt_id, results)
 
@@ -1342,6 +1752,7 @@ class EvolutionEngine:
         usage = summarize_usage(
             self.store.list_attempts(checkpoint.experiment_id),
             checkpoint.config,
+            self.store.list_provider_requests(checkpoint.experiment_id),
         )
         reason = budget_stop_reason(usage, checkpoint.config.budgets, before_attempt=False)
         if reason is not None:
@@ -1353,7 +1764,25 @@ class EvolutionEngine:
         attempt_id: str,
         results: tuple[TaskResult, ...],
     ) -> EvaluationAttempt:
-        attempt = self.store.complete_attempt(attempt_id, results)
+        try:
+            self._verify_experiment_identity(checkpoint, "attempt_completion")
+            attempt = self.store.complete_attempt(attempt_id, results)
+        except Exception as exc:
+            error = (
+                _diagnostic_record(exc)
+                or (
+                    "model_output_status=persistence_failed"
+                    if any(result.code_artifact_id is not None for result in results)
+                    else "attempt_status=completion_persistence_failed"
+                )
+            )
+            try:
+                self.store.fail_attempt(attempt_id, error)
+            except Exception:
+                # Leave recovery to the existing lease reconciliation if SQLite itself
+                # cannot record the failure now. The original completion error is kept.
+                pass
+            raise
         self._ensure_completed_attempt_within_budget(checkpoint)
         return attempt
 

@@ -434,7 +434,7 @@ class EvolutionEngineTests(unittest.TestCase):
             store._connection.execute(f"PRAGMA user_version = {old_version}")
 
         with SQLiteStore(database) as store:
-            self.assertEqual(store._connection.execute("PRAGMA user_version").fetchone()[0], 11)
+            self.assertEqual(store._connection.execute("PRAGMA user_version").fetchone()[0], 15)
             self.assertIsNotNone(
                 store._connection.execute(
                     "SELECT name FROM sqlite_master WHERE type='table' "
@@ -487,6 +487,28 @@ class EvolutionEngineTests(unittest.TestCase):
             self.assertEqual(store.certification_count(experiment_id), 5)
             self.assertEqual(store.count_attempts(experiment_id), 5)
             self.assertEqual(checkpoint.frontier_candidate_id, second.version.candidate_id)
+
+    def test_equal_score_loser_reason_does_not_claim_a_higher_score(self) -> None:
+        payload = demo_config_data()
+        payload["strategy_options"]["max_candidate_variants"] = 2
+        payload["budgets"]["max_attempts"] = 7
+        config = ExperimentDefinition.model_validate(payload)
+
+        with SQLiteStore(self.database) as store:
+            engine = EvolutionEngine(store, strategy=DuplicateProposalStrategy())
+            experiment_id = engine.create_experiment(config)
+            checkpoint = engine.run(experiment_id)
+            first, second = store.candidates_for_generation(experiment_id, 1)
+
+            self.assertEqual(first.version.score, second.version.score)
+            self.assertGreater(first.version.score, 0.5)
+            self.assertEqual(first.version.status, CandidateStatus.REJECTED)
+            self.assertEqual(second.version.status, CandidateStatus.ACCEPTED)
+            self.assertEqual(checkpoint.frontier_candidate_id, second.version.candidate_id)
+            self.assertEqual(
+                first.version.decision_reason,
+                "another candidate was selected for the single frontier",
+            )
 
     def test_invalid_result_closes_active_attempt_without_certifying(self) -> None:
         with SQLiteStore(self.database) as store:

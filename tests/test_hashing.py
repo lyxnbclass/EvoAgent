@@ -8,7 +8,11 @@ from evoagent.core.config import (
     build_frozen_evaluation_contract,
     build_run_manifest,
 )
-from evoagent.core.contracts import ExperimentDefinition, FrozenEvaluationContract
+from evoagent.core.contracts import (
+    BaselineProtocol,
+    ExperimentDefinition,
+    FrozenEvaluationContract,
+)
 from evoagent.core.hashing import (
     canonical_json_v1,
     canonical_sha256,
@@ -77,6 +81,27 @@ class CanonicalHashTests(unittest.TestCase):
             score_comparability_key(
                 build_frozen_evaluation_contract(ExperimentDefinition.model_validate(changed_seed))
             ),
+        )
+
+    def test_reference_and_model_baseline_protocols_are_not_score_comparable(self) -> None:
+        reference = build_frozen_evaluation_contract(demo_experiment())
+        model_baseline = FrozenEvaluationContract.model_validate(
+            {
+                **reference.model_dump(mode="json"),
+                "baseline_protocol": BaselineProtocol.MODEL_GENERATED_TRAIN_ONCE.value,
+            }
+        )
+
+        self.assertEqual(reference.contract_version, 2)
+        self.assertEqual(model_baseline.contract_version, 2)
+        self.assertEqual(reference.baseline_protocol, BaselineProtocol.REFERENCE)
+        self.assertEqual(
+            model_baseline.baseline_protocol,
+            BaselineProtocol.MODEL_GENERATED_TRAIN_ONCE,
+        )
+        self.assertNotEqual(
+            score_comparability_key(reference),
+            score_comparability_key(model_baseline),
         )
 
     def test_comparison_contract_rejects_ephemeral_metadata(self) -> None:

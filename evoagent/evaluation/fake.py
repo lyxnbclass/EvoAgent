@@ -13,7 +13,18 @@ from evoagent.core.engine_contracts import CandidateVersion, FixtureBehavior
 
 
 class EvaluationExecutionError(RuntimeError):
-    """A retryable deterministic evaluator failure."""
+    """An evaluator failure with explicit retryability and optional safe diagnostics."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        retryable: bool = True,
+        diagnostic_record: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+        self.diagnostic_record = diagnostic_record
 
 
 class DeterministicFixtureEvaluator:
