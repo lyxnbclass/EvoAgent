@@ -3,6 +3,7 @@ import { get as httpGet } from "node:http";
 import { spawn, type ChildProcess } from "node:child_process";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -12,6 +13,10 @@ const workspaceRoot = resolve(e2eDirectory, "../..");
 const python = join(workspaceRoot, ".venv", "Scripts", "python.exe");
 const apiBase = "http://127.0.0.1:18000";
 const webDirectory = resolve(e2eDirectory, "..");
+const configuredE2eRoot = process.env.EVOAGENT_E2E_DIR?.trim();
+const e2eRoot = configuredE2eRoot
+  ? resolve(configuredE2eRoot)
+  : resolve(tmpdir(), "evoagent-playwright-e2e");
 
 let databaseDirectory = "";
 let databasePath = "";
@@ -25,9 +30,8 @@ let apiOutput = "";
 
 test.beforeAll(async () => {
   if (!existsSync(python)) throw new Error(`Python environment not found: ${python}`);
-  const runtimeDirectory = join(workspaceRoot, ".evoagent");
-  mkdirSync(runtimeDirectory, { recursive: true });
-  databaseDirectory = mkdtempSync(join(runtimeDirectory, "m5b-playwright-"));
+  mkdirSync(e2eRoot, { recursive: true });
+  databaseDirectory = mkdtempSync(join(e2eRoot, "run-"));
   databasePath = join(databaseDirectory, "acceptance.sqlite3");
   markerDirectory = join(databaseDirectory, "markers");
   mkdirSync(markerDirectory);
@@ -304,7 +308,11 @@ async function waitForWeb(): Promise<void> {
     if (webProcess?.exitCode !== null) {
       throw new Error(`Vite exited before becoming ready (${webProcess?.exitCode}): ${webOutput}`);
     }
-    if (webOutput.includes("Local:   http://127.0.0.1:15174/")) return;
+    const plainOutput = webOutput.replace(
+      /\u001b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\))/g,
+      "",
+    );
+    if (plainOutput.includes("Local:   http://127.0.0.1:15174/")) return;
     await delay(250);
   }
   throw new Error(`Vite did not report ready at 127.0.0.1:15174: ${webOutput}`);
