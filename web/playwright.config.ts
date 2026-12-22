@@ -1,9 +1,11 @@
 import { defineConfig } from "@playwright/test";
-import { dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 
-const webDirectory = dirname(fileURLToPath(import.meta.url));
-const workspaceRoot = resolve(webDirectory, "..");
+const configuredE2eRoot = process.env.EVOAGENT_E2E_DIR?.trim();
+const e2eRoot = configuredE2eRoot
+  ? resolve(configuredE2eRoot)
+  : resolve(tmpdir(), "evoagent-playwright-e2e");
 
 export default defineConfig({
   testDir: "./e2e",
@@ -12,10 +14,10 @@ export default defineConfig({
   timeout: 150_000,
   globalTimeout: 480_000,
   expect: { timeout: 20_000 },
-  outputDir: resolve(workspaceRoot, ".evoagent/m5b-playwright-output"),
+  outputDir: join(e2eRoot, "playwright-output"),
   reporter: [
     ["list"],
-    ["json", { outputFile: resolve(workspaceRoot, ".evoagent/m5b-playwright-results.json") }],
+    ["json", { outputFile: join(e2eRoot, "playwright-results.json") }],
   ],
   use: {
     baseURL: "http://127.0.0.1:15174",
