@@ -1,6 +1,6 @@
 # EvoAgent — 验收进度
 
-**当前结论（2026-12-20）：M0–M5b 已验收；M6 正式 `model-generated-shared-context-v2` 三策略（Hill Climb / PPC / PPC+Regularization）REAL 对照实验（`offline-prep-v7`）及 11/11 收据离线 Docker 复评（`REPLAY-20261220-002`）已全部通过，M6 核心实验与复现闭环达成（post-fix 离线静态检查与前端 typecheck/8 单测/build 均通过；单次全量 `pytest` 为 283 passed / 1 failed [宿主休眠致 240s 超时，独立唤醒复跑 1 passed] / 2 skipped，Playwright E2E 因保持 `.evoagent/` 不变跳过；无休眠单次全量 `pytest` 复验与 M7 归档待收尾）。** 三组共享同一冻结身份 v4、FrozenEvaluationContract v5 与 Gate comparison key（`sha256:3a7494b1...`），总计 12/12 次 Provider 请求成功、15/15 次 attempt 完成、实耗 8,155 / 30,720 预算 tokens（26.55%）、0 失败/0 未决请求、0 残留容器。`date-parse-v1` 在 `deepseek-flash` 上存在明显 ceiling effect（三组 Train/Gate baseline 均为 1.0），三组均按规则保留 baseline，不据此声称算法优劣或性能提升；`cost_usd` 为 `null`（N/A）。旧 `reference-v1` 及历史 `model-generated-train-once-v1` 记录均保留隔离、不与 v2 混比；M6 完整明细及剩余收尾项详见下文；M7 尚未开始。
+**当前结论（2026-12-22）：M0–M7 v1 发布验收全部完成（分支 `feat/m7-final-release`，基于已合并 PR #6 `15d96466e9e78c948642586c95398f3fdf8ed95d`）。** 离线静态检查（`compileall`、`ruff`、`mypy` 43 源文件、`git diff --check`）、无休眠单次全量离线 `pytest`（`284 passed, 0 failed, 2 skipped, 1 warning`，`1376.24s`）、前端 `typecheck` / `vitest`（`8/8`） / `build`，以及完成 `.evoagent/` 解耦与 `waitForWeb()` ANSI 修复后的 **vanilla** Playwright E2E（`1 passed / 0 failed / 0 skipped`，`101.08s`，未设 `NO_COLOR`/`FORCE_COLOR`）均全部通过，真实 Edge 浏览器截图保存在 `.evoagent/` 之外；`.evoagent/` 维持严格未触碰（139 个顶层条目）。M6 正式 `model-generated-shared-context-v2` 三策略（Hill Climb / PPC / PPC+Regularization）REAL 对照实验（`offline-prep-v7`）及 11/11 收据离线 Docker 复评（`REPLAY-20261220-002`）已归档：三组共享同一冻结身份 v4、FrozenEvaluationContract v5 与 Gate comparison key（`sha256:3a7494b1...`），12/12 请求成功、15/15 attempts 完成、实耗 8,155 / 30,720 预算 tokens（26.55%）、0 失败/0 未决/0 残留容器。`date-parse-v1` 在 `deepseek-flash` 上存在明显 ceiling effect（三组 Train/Gate baseline 均为 1.0，均按规则保留 baseline），不据此声称算法优劣或性能提升；`cost_usd` 为 `null`（N/A）；旧 `reference-v1` 与历史 `model-generated-train-once-v1` 记录保持只读隔离。完整 2026-12-22 M7 验收证据与已知限制详见文末。
 
 | 里程碑 | 状态 | 验收证据 |
 |---|---|---|
@@ -11,8 +11,8 @@
 | M4 | 验收通过 | 在原 M4 验收上补修 wall-time 截止与 token 启动前预检。全量 pytest 84 passed、1 skipped；Ruff、mypy、compileall、diff 检查通过。复测了 1 秒 / 0.4 秒慢评测取消、max_tokens=1 零 attempt、stop/reserve、部分用量、重试恢复、5/6 attempt 对照及过滤开关对照。 |
 | M5a | 实现及浏览器验收通过 | 只读 API、SQLite 持久任务轮询/idle worker、四个 React 页面、JSON/CSV 导出已完成。99 passed、1 skipped；Ruff、mypy、compileall、前端 typecheck、6 项页面测试和 build 通过。三策略 DEMO 与 SQLite/API/导出一致；不匹配评分契约返回 `409 INCOMPARABLE_CONTRACT`。详情、谱系、比较和语言切换均有页面验收记录。 |
 | M5b | 验收通过 | M5b API、worker 和网页交互已分批提交；108 passed、1 skipped，Ruff/mypy/compileall、Vitest 8 项、typecheck、build、Playwright E2E 均通过。详见下方 M5b 验收记录。 |
-| M6 | 核心 REAL 三策略对照与离线 Docker 复评通过（收尾回归见 2026-12-20 回归记录） | 2026-12-20 `offline-prep-v7` 完成 `model-generated-shared-context-v2` 正式三策略 REAL 对照（`deepseek-flash` / `date-parse-v1`，统一冻结源码包 `sha256:a8398d92...`、Eval Identity v4 `sha256:2a195d67...`、Gate comparison key `sha256:3a7494b1...`）：12/12 请求成功、15/15 attempts 完成、实耗 8,155/30,720 tokens（26.55%），`REPLAY-20261220-002` 离线 Docker 复评 11/11 `consistent`（HC 5/5、PPC 3/3、PPC+Reg 3/3）、0 额外请求、0 残留容器。`date-parse-v1` 存在 ceiling effect（三组均为 1.0/1.0、保留 baseline），不作性能提升结论，`cost_usd=null`。post-fix 离线回归：`compileall`/`ruff`/`mypy`（43 源文件）/`git diff --check` 及前端 `typecheck`/`vitest`（8/8）/`build` 均通过；单次全量 `pytest` 283 passed、1 failed（`test_frozen_worker_real_docker_scoring_and_offline_replay` 因宿主休眠 ~2h11m 触发 240s 超时，独立唤醒复跑 1 passed / 49.40s）、2 skipped（Windows symlink `WinError 1314`），其中历史 socketpair 用例 `test_worker_persists_tool_call_results_and_api_never_exposes_secret_or_gate_data` 本轮通过；`npm run test:e2e` 因硬编码写 `.evoagent/` 经批准跳过；`README.md` 已同步。无休眠单次全量 `pytest` 与 M7 浏览器截图待后续收尾。 |
-| M7 | 未开始 | — |
+| M6 | 验收通过（含 2026-12-20 REAL 对照/复评与 2026-12-22 无休眠全量回归） | 2026-12-20 `offline-prep-v7` 完成 `model-generated-shared-context-v2` 正式三策略 REAL 对照（`deepseek-flash` / `date-parse-v1`，统一冻结源码包 `sha256:a8398d92...`、Eval Identity v4 `sha256:2a195d67...`、Gate comparison key `sha256:3a7494b1...`）：12/12 请求成功、15/15 attempts 完成、实耗 8,155/30,720 tokens（26.55%），`REPLAY-20261220-002` 离线 Docker 复评 11/11 `consistent`（HC 5/5、PPC 3/3、PPC+Reg 3/3）、0 额外请求、0 残留容器。`date-parse-v1` 存在 ceiling effect（三组均为 1.0/1.0、保留 baseline），不作性能提升结论，`cost_usd=null`。2026-12-20 首轮全量 `pytest` 因宿主休眠触发 1 项超时（独立复跑通过），已由 2026-12-22 无休眠单次全量 `pytest`（`284 passed, 0 failed, 2 skipped, 1 warning`）补齐闭环。 |
+| M7 | 验收通过（2026-12-22） | 分支 `feat/m7-final-release`（基于 PR #6 `15d96466...`）完成 Playwright E2E 目录解耦（`EVOAGENT_E2E_DIR` / `os.tmpdir()`）与 `waitForWeb()` ANSI 剥离修复；全套离线验证通过：`compileall`/`ruff`/`mypy`（43 文件）/`git diff --check`、无休眠单次全量 `pytest`（`284 passed, 0 failed, 2 skipped, 1 warning`，`1376.24s`）、前端 `typecheck`/`vitest`（8/8）/`build`、vanilla `npm run test:e2e`（`1 passed / 0 failed / 0 skipped`，`101.08s`）；真实 Edge 浏览器截图（`comparison.png`、`incompatible-compare-zh.png`）存于 `.evoagent/` 之外；`.evoagent/` 139 条目严格未触碰；`QA_CHECKLIST.md`、`README.md` 与本文档同步归档。 |
 
 ## M0 交付
 
@@ -1077,3 +1077,49 @@ if ($pytestExit -ne 0) { throw "Docker integration tests failed with exit code $
 | 前端 Playwright E2E | `npm run test:e2e`（`web/`） | 未执行（SKIPPED） | — | **经协调者批准跳过**：`web/playwright.config.ts` 与 `web/e2e/interactive_runs.spec.ts` 虽仅跑离线 DEMO，但硬编码写入 `.evoagent/m5b-playwright-*`、`.evoagent/m5b-playwright-output` 与 `.evoagent/m5b-playwright-results.json`，与本轮严格保持 `.evoagent/` 不变的要求冲突；未改动 E2E 配置或用例。 |
 
 - **如实披露的限制与结论：** 本轮所有静态检查、前端 typecheck/unit/build、以及全量 286 项中的 283 项 + 独立复跑的 1 项均通过，且未发现生产代码或测试缺陷；但因全量单次执行期间宿主休眠触发 1 项 240s 超时、2 项 Windows symlink 权限跳过以及 Playwright E2E 因 `.evoagent/` 写入冲突跳过，不将本轮标注为“单次零失败全量通过”。后续在不休眠宿主下重跑单次全量 `pytest` 并在允许写临时目录时补跑 `npm run test:e2e` 即可闭环。
+
+## 2026-12-22 M7 最终发布验收
+
+- **基线与变更范围：** 分支 `feat/m7-final-release` 基于已合并 PR #6 提交 `15d96466e9e78c948642586c95398f3fdf8ed95d`。本阶段未修改任何 `evoagent/` 后端源码或 `tests/` 测试用例，仅包含两项离线 E2E 稳健性改动与三份发布文档收尾：
+  - **Playwright E2E 与 `.evoagent/` 解耦（`web/playwright.config.ts`、`web/e2e/interactive_runs.spec.ts`）：** 将 E2E 运行库、截图、`playwright-output` 与 `playwright-results.json` 从硬编码的 `.evoagent/` 改为 `EVOAGENT_E2E_DIR` 环境变量指定目录，未设置时默认写入系统临时目录 `os.tmpdir()/evoagent-playwright-e2e`，确保 E2E 执行不触碰已封存的 `.evoagent/` 证据目录。
+  - **`waitForWeb()` ANSI 剥离修复（`web/e2e/interactive_runs.spec.ts`）：** M7-VERIFY-001 首次 vanilla E2E（Attempt 1）暴露 `webOutput.includes("Local:   http://127.0.0.1:15174/")` 在 Playwright 默认彩色 worker 环境下因 Vite 输出 ANSI 转义序列而超时失败（exit 1）。现于匹配前剥离 CSI/OSC ANSI 转义序列，同时完整保留 `30_000ms` 超时、子进程提前退出检查与 stderr 诊断输出，无需 `NO_COLOR=1` / `FORCE_COLOR=0` 即可稳定通过。
+- **执行环境与隔离守卫：** 全程在 Windows 宿主（Python `3.14.6` / `.venv`、Docker Engine `29.8.0`、Node/npm、Vite `7.1.7`、Vitest `3.2.4`、TypeScript `5.9.3`、Playwright `1.65.1` / Edge Chromium）执行，严格设 `EVOAGENT_ALLOW_REAL=0`、`PYTHONDONTWRITEBYTECODE=1`，清除所有 `*API_KEY` / `*PROVIDER_KEY` / `*SECRET` / `*TOKEN` 与 `GIT_CONFIG_*` 环境变量；0 次 REAL Provider 请求，0 次读取/写入/打开 `.evoagent/`（前后严格保持 `139` 个顶层条目），测试前后残留 Python 进程为 `0`，Docker 容器列表保持原有 3 个无关已退出历史容器不变（0 个新增/残留 `evoagent` 容器）。
+
+### M7-VERIFY-001 & M7-RELEASE-001 实际命令与结果
+
+| 阶段 / 检查项 | 实际命令 | 退出码 | 耗时 | 观测结果 |
+|---|---|---:|---:|---|
+| 字节码编译（M7-VERIFY-001） | `.\.venv\Scripts\python.exe -B -m compileall -q evoagent tests` | `0` | `0.76s` | PASS — 无错误输出 |
+| Ruff 检查（M7-VERIFY-001） | `.\.venv\Scripts\python.exe -m ruff check --no-cache evoagent tests` | `0` | `1.40s` | PASS — `All checks passed!` |
+| MyPy 类型检查（M7-VERIFY-001） | `.\.venv\Scripts\python.exe -m mypy --cache-dir "$env:TEMP\evoagent-mypy-cache-m7" evoagent` | `0` | `14.71s` | PASS — `Success: no issues found in 43 source files` |
+| Git 空白检查（M7-VERIFY-001） | `git -c core.fsmonitor=false diff --check` | `0` | `0.09s` | PASS — 无空白错误 |
+| 无休眠单次全量离线 `pytest`（M7-VERIFY-001） | `.\.venv\Scripts\python.exe -B -m pytest -v -rs --tb=short -o "cache_dir=$env:TEMP\evoagent-pytest-cache-m7"` | `0` | `1376.24s`（外层 `1377.46s`） | **PASS — `284 passed, 0 failed, 2 skipped, 1 warning`**（286 collected）。2 项 skip 为非提权 Windows symlink 创建限制（`tests/test_m2_guardrails.py:713` `[WinError 1314]`、`tests/test_m6_real_evaluation.py:2722` `OSError`）；1 项 warning 为 Starlette `BlockingPortal` 弃用提示。含全部 M6 真实固定 Docker 评分与离线 Replay 用例通过，0 残留容器。 |
+| Playwright E2E 修复前 Attempt 1（vanilla，M7-VERIFY-001） | `npm run test:e2e`（`web/`，`EVOAGENT_E2E_DIR=$env:TEMP\evoagent-m7-e2e`，未设 `NO_COLOR`/`FORCE_COLOR`） | `1` | `34.19s` | **FAIL — `0 passed / 1 failed / 0 skipped`**；暴露 `waitForWeb()` 在 Vite ANSI 彩色输出下超时缺陷。 |
+| Playwright E2E 修复前 Attempt 2（`NO_COLOR=1 FORCE_COLOR=0`，M7-VERIFY-001） | `npm run test:e2e`（`web/`，`NO_COLOR=1`、`FORCE_COLOR=0`、`EVOAGENT_E2E_DIR=$env:TEMP\evoagent-m7-e2e`） | `0` | `99.51s`（Playwright 内部 `98291.898ms`） | **PASS — `1 passed / 0 failed / 0 skipped / 0 flaky`**；产出首套真实 Edge 浏览器截图与 `playwright-results.json`。 |
+| 前端 TypeScript 检查（M7-RELEASE-001） | `npm run typecheck`（`web/`） | `0` | `2.92s` | PASS — `tsc --noEmit` 无报错 |
+| 前端单元测试（M7-RELEASE-001） | `npm test`（`web/`） | `0` | `5.02s` | PASS — `1 test file passed`、`8 passed (8)`（`src/App.test.tsx`） |
+| 前端生产构建（M7-RELEASE-001） | `npm run build`（`web/`） | `0` | `3.91s`（vite `941ms`） | PASS — `53 modules transformed`，`dist/` 构建完成 |
+| Playwright E2E 修复后 **vanilla**（M7-RELEASE-001） | `npm run test:e2e`（`web/`，仅设绝对路径 `EVOAGENT_E2E_DIR=$env:TEMP\evoagent-m7-e2e-vanilla`，`NO_COLOR` 与 `FORCE_COLOR` 均未设置） | `0` | `101.08s`（Playwright 内部 `99920.225ms`） | **PASS — `1 passed / 0 failed / 0 skipped / 0 flaky`**；验证 ANSI 剥离修复后 vanilla 环境下无需色彩抑制环境变量即可全流程通过（创建、幂等重试、取消/恢复、worker 崩溃恢复、Hill Climb vs PPC 对照、JSON/CSV 下载、中文不兼容契约拒绝 `evaluation_tasks`、API/worker 重启保留历史）。 |
+
+### M7 真实浏览器截图与外部归档证据（`.evoagent/` 之外）
+
+所有截图均由真实 Edge Chromium 浏览器在运行中的本地 FastAPI + SQLite Worker + Vite 控制台抓取，已逐张校验 PNG 头、分辨率并人工核视，归档于仓库 `.evoagent/` 之外的持久化临时目录：
+
+| 批次 | 文件名 | 持久化路径 | 字节数 | 分辨率 | SHA-256 |
+|---|---|---|---:|---|---|
+| M7-VERIFY-001（Attempt 2） | `comparison.png` | `C:\Users\Lenovo\AppData\Local\Temp\evoagent-m7-e2e-artifacts\comparison.png` | `160,215` | `1280x2103` | `34ADD7DFDFEF58C9C3266BEF8E92083E826C764991642E80EB3ACAD69B3F295E` |
+| M7-VERIFY-001（Attempt 2） | `incompatible-compare-zh.png` | `C:\Users\Lenovo\AppData\Local\Temp\evoagent-m7-e2e-artifacts\incompatible-compare-zh.png` | `73,207` | `1280x799` | `512A61E26B480C09E4982E6B1D4F93837A1E43E4ECF196FBBFB996DEA56EE24C` |
+| M7-RELEASE-001（Post-fix vanilla） | `comparison.png` | `C:\Users\Lenovo\AppData\Local\Temp\evoagent-m7-e2e-artifacts\vanilla\comparison.png` | `160,090` | `1280x2103` | `C4F7A62C4769AAE753FC3208CFE0D11A4427286B73D5237452827CA1E38295A5` |
+| M7-RELEASE-001（Post-fix vanilla） | `incompatible-compare-zh.png` | `C:\Users\Lenovo\AppData\Local\Temp\evoagent-m7-e2e-artifacts\vanilla\incompatible-compare-zh.png` | `73,124` | `1280x799` | `A2245667465C070DE89589301D0C7A16AF0F8C7714EC5CC17A93B86B36FEAD37` |
+| M7-RELEASE-001（Post-fix vanilla） | `evidence.txt` | `C:\Users\Lenovo\AppData\Local\Temp\evoagent-m7-e2e-artifacts\vanilla\evidence.txt` | `290` | text | `5936666E88DEB5619AE937813EE7CE28EB31117BB3E4811192E05FC47501093E` |
+| M7-RELEASE-001（Post-fix vanilla） | `playwright-results.json` | `C:\Users\Lenovo\AppData\Local\Temp\evoagent-m7-e2e-artifacts\vanilla\playwright-results.json` | `4,068` | json | `C6CF6840C1C550ADFFCF7E646A6FF8C475AC4526EE0F78C313560C6A59FCF784` |
+
+### 已知限制与诚实边界（v1 发布披露）
+
+- **非提权 Windows symlink 跳过：** 全量 `pytest` 中 2 项真实 OS symlink 测试（`tests/test_m2_guardrails.py:713` 与 `tests/test_m6_real_evaluation.py:2722`）因 Windows 账户缺少符号链接特权（`WinError 1314`）跳过；确定性 symlink / reparse-point 拒绝分支测试及提权真实 junction 测试均已通过。
+- **`cost_usd=null`（N/A）：** 未集成供应商实时计费 API，系统按约束保持未知费用为 `null`（UI/导出展示 `N/A`，绝不写作 `0`）；实际开销须以供应商账单另行核对。
+- **M6 `date-parse-v1` ceiling effect 与单 seed 限制：** 2026-12-20 `offline-prep-v7` 三组（HC / PPC / PPC+Reg）在 `deepseek-flash` 上 Train/Gate baseline 均达 `1.0/1.0`，三组按严格改进规则保留 baseline，不构成任何算法优劣或性能提升证据；三组为单 seed、匹配资源上限（`4 requests / 5 attempts / 10,240 budgeted tokens`），且 PPC / PPC+Reg 含 2 次 Train probe 与 HC 的 3 次 candidate Gate 训练暴露结构不同。
+- **M7 浏览器截图边界：** 本次归档的真实 Edge 截图来自离线 DEMO 控制台全流程（`comparison.png`、`incompatible-compare-zh.png`）；已封存的 `.evoagent/` 目录（含 M6 REAL SQLite）全程严格保持 139 条目未触碰，未在浏览器中打开。
+- **`EVOAGENT_E2E_DIR` 相对路径说明（P3）：** `web/playwright.config.ts` 与 `web/e2e/interactive_runs.spec.ts` 使用 `path.resolve(EVOAGENT_E2E_DIR)`，若传入相对路径将相对于当前进程工作目录解析；建议显式传入 `.evoagent/` 之外的绝对路径，或留空使用默认 `os.tmpdir()/evoagent-playwright-e2e`。
+- **第三方弃用告警：** `pytest` 存在 1 条 Starlette `testclient.py:45` 对 AnyIO `BlockingPortal` 别名的 `DeprecationWarning`，非本仓库代码错误。
+- **安全与运维边界：** 默认 `EVOAGENT_ALLOW_REAL=0` 且服务仅绑定 `127.0.0.1`；Docker 隔离不能替代内核级多租户安全边界；Frozen Source Bundle 绑定第一方 `evoagent/**/*.py` 源码而非完整 OS/Python/Docker 镜像；工件 orphan GC 与 DB+工件归档打包仍为后续运维增强项。

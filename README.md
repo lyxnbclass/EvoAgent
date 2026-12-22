@@ -2,15 +2,16 @@
 
 EvoAgent is an independent, local-first project for evaluating coding-agent harness strategies. The final v1 deliverable is a working browser console backed by a reproducible evaluation engine. See PRD.md, TECHNICAL_DESIGN.md, and PLAN.md for the product and milestone boundaries.
 
-## Implemented
+## Implemented (M0–M7 v1 release)
 
-M0 provides immutable Pydantic contracts, safe YAML configuration loading, versioned canonical JSON hashing, and deterministic non-executable fixtures.
-
-M1 adds a persistent deterministic Hill Climb engine, explicit state transitions, a SQLite event log, immutable logical evaluation receipts, bounded retries, recovery, and a CLI. The DEMO produces one accepted candidate and one rejected candidate. It is synthetic fixture behavior, not evidence of coding-task performance. No candidate code, shell command, benchmark, or model API is executed.
-
-M3 adds structured Train-only PPC probes, deterministic failure categories, behavior comparison and composition, plus a persistent trace-backed lesson store. Later generations retrieve earlier Train lessons when proposing probes. The composed candidate goes through the same frozen Gate scorer and immutable certification path as Hill Climb. M3 DEMO uses deterministic fixtures only; its outcomes are not coding-task performance evidence.
-
-Strategies receive public train task descriptors, Train results and Train-derived lessons only. Gate labels remain inside the trusted deterministic evaluator and are used only for admission; Sealed tasks are never exposed to PPC or lessons. Candidate decisions use the persisted gate score. `run_manifest_hash` remains separate from the evaluation-only `score_comparability_key`.
+- **M0:** Immutable Pydantic contracts, safe YAML configuration loading, versioned canonical JSON hashing (`run_manifest_hash` separated from evaluation-only `score_comparability_key`), and deterministic non-executable fixtures.
+- **M1:** Persistent deterministic Hill Climb engine, explicit state transitions, SQLite event log, immutable logical evaluation receipts, bounded retries, recovery, and CLI. DEMO outcomes are synthetic fixture behavior, not coding-task performance evidence.
+- **M2:** Frozen `train`/`gate`/`sealed` splits, isolated candidate Git snapshots, strict allowlisted mutation paths (`target/prompts/**` and approved `target/skills/**`), symlink/reparse-point fail-closed checks, and a restricted Docker sandbox (`sandbox-smoke`).
+- **M3:** Structured Train-only PPC probes, deterministic failure categories, behavior comparison and composition, and a persistent trace-backed lesson store. Later generations retrieve earlier Train lessons; composed candidates enter the same frozen Gate scorer and immutable certification path as Hill Climb. Gate labels and Sealed tasks are never exposed to strategies or lessons.
+- **M4:** Regularization ablation (`ppc+regularization`, a configurable PPC filter variant with file/line caps and exact diff dedup — not a third algorithm), hard attempt/wall-time/token budgets, explicit unknown-usage reserve/stop accounting (`null`/`N/A`, never zero), and Train-search vs Gate-final spend separation.
+- **M5a–M5b:** Loopback FastAPI (`127.0.0.1`), durable SQLite job queue with leases/heartbeats/idempotency/crash recovery, React/TypeScript/Vite browser console (`/experiments`, `/experiments/new`, `/experiments/:id`, `/compare`, `/lineage/:id`), JSON/CSV exports with CSV formula escaping, bilingual EN/ZH UI, and Playwright E2E coverage.
+- **M6:** Opt-in REAL evaluation (`EVOAGENT_ALLOW_REAL=0` by default) under `model-generated-shared-context-v2`, Frozen Source Bundle / Evaluation Identity v4 / RunManifest v5, isolated `python -I` frozen-ZIP worker execution, pinned Docker scoring, and read-only `audit-score` offline replay. On 2026-12-20, Phase B v7 completed the formal three-configuration REAL comparison (`deepseek-flash` / `date-parse-v1`: 12/12 provider requests succeeded, 15/15 attempts completed, 8,155/30,720 budgeted tokens consumed, `cost_usd=null`, 11/11 offline Docker replays `consistent`). All three arms hit a `1.0/1.0` ceiling effect on `date-parse-v1` and retained baseline, so no algorithm superiority or performance gain is claimed.
+- **M7 (2026-12-22):** Final release validation passed offline with `EVOAGENT_ALLOW_REAL=0`: `compileall`, `ruff`, `mypy` (43 files), `git diff --check`, awake single-shot `pytest` (`284 passed, 0 failed, 2 skipped, 1 warning`), web `typecheck`/`vitest` (8/8)/`build`, and vanilla Playwright E2E (`1 passed / 0 failed / 0 skipped`, decoupled from `.evoagent/` via `EVOAGENT_E2E_DIR` / `os.tmpdir()`) with real Edge Chromium screenshots archived outside `.evoagent/`. See `docs/STATUS.md` and `QA_CHECKLIST.md`.
 
 ## Local setup
 
@@ -38,17 +39,19 @@ The evoagent console command is installed by the editable package as an equivale
 
 The SQLite database and its WAL files are local runtime data and are ignored by Git. The M1 engine is single-process. M5a adds a durable job queue and health-reporting worker; M5b enables that worker to execute queued runs.
 
-## M5b interactive dashboard
+## Interactive browser DEMO (clean checkout)
 
-The React browser console uses the same Engine and SQLite records as the API and worker. Start the API, worker, and Vite app in three separate PowerShell terminals. Keep the same database path in each command:
+The React browser console uses the same Engine and SQLite records as the API and worker, with `EVOAGENT_ALLOW_REAL=0` by default and no external API credentials required. From a clean checkout, start the API, worker, and Vite dev server in three separate PowerShell terminals using the same database path:
 
 ~~~powershell
-$env:EVOAGENT_DB = ".evoagent\m5b.sqlite3"
+$env:EVOAGENT_ALLOW_REAL = "0"
+$env:EVOAGENT_DB = ".evoagent\demo-console.sqlite3"
 .\.venv\Scripts\python.exe -m uvicorn evoagent.api.app:app --host 127.0.0.1 --port 8000
 ~~~
 
 ~~~powershell
-.\.venv\Scripts\python.exe -m evoagent.worker --db .evoagent\m5b.sqlite3
+$env:EVOAGENT_ALLOW_REAL = "0"
+.\.venv\Scripts\python.exe -m evoagent.worker --db .evoagent\demo-console.sqlite3
 ~~~
 
 ~~~powershell
@@ -56,7 +59,7 @@ npm --prefix web ci
 npm --prefix web run dev
 ~~~
 
-Open `http://127.0.0.1:5173/experiments`. The Vite server proxies `/api/v1` to the loopback API. Use **New experiment** to select a registered strategy and dataset, then create and start a DEMO run. Run requests are persisted before the API returns; the worker executes them asynchronously. Run controls support cancellation and checkpoint-based resume. M5a introduced the read-only views, comparison, lineage, and export pages; M5b adds experiment creation and run controls.
+Open `http://127.0.0.1:5173/experiments`. The Vite server proxies `/api/v1` to `http://127.0.0.1:8000`. Use **New experiment** to create and start deterministic Hill Climb, PPC, or PPC+regularization DEMO runs, inspect candidate lineage and Train lessons, compare compatible runs, and export JSON/CSV reports. (You can also pre-populate a three-configuration DEMO database with `.\.venv\Scripts\python.exe -m evoagent ablation-demo --db .evoagent\demo-console.sqlite3` before starting the API and worker.)
 
 ## M1 and M3 budget rules
 
@@ -67,21 +70,39 @@ For PPC, `probe_count` must be at least 2. The validated attempt budget reserves
 ## Checks
 
 ~~~powershell
-python -m pytest -q
-python -m ruff check .
-python -m mypy evoagent
-python -m compileall -q evoagent
+$env:EVOAGENT_ALLOW_REAL = "0"
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m ruff check .
+.\.venv\Scripts\python.exe -m mypy evoagent
+.\.venv\Scripts\python.exe -m compileall -q evoagent tests
+npm --prefix web run typecheck
+npm --prefix web test
+npm --prefix web run build
+# Playwright E2E writes to os.tmpdir()/evoagent-playwright-e2e by default (never .evoagent/).
+# To choose a custom output directory, pass an absolute path via EVOAGENT_E2E_DIR:
+# $env:EVOAGENT_E2E_DIR = "$env:TEMP\evoagent-e2e"
+npm --prefix web run test:e2e
 ~~~
+
+## Known limitations
+
+- **Default offline safety:** `EVOAGENT_ALLOW_REAL` defaults to `0` and all web services bind to `127.0.0.1`. Opt-in REAL runs require `--allow-real`, a pinned Docker image digest, and provider credentials supplied strictly via environment variables outside Git/logs/UI.
+- **M6 `date-parse-v1` ceiling effect & single-seed scope:** The 2026-12-20 M6 REAL three-arm comparison reached `1.0/1.0` baseline across Hill Climb, PPC, and PPC+regularization, so all arms retained baseline. It validates the reproducible execution/replay pipeline, not algorithmic superiority. Matched resource ceilings do not imply identical training exposure (PPC executes two Train probes vs Hill Climb's three candidate Gate evaluations).
+- **Unknown monetary cost (`cost_usd=null`):** No vendor billing API is integrated; unknown cost and token fields remain `null` (`N/A` in UI/exports) and never default to `0`.
+- **Non-elevated Windows symlinks:** Two real OS symlink tests skip on non-elevated Windows (`WinError 1314`); deterministic symlink/reparse-point fail-closed tests and elevated junction tests pass.
+- **Runtime & tooling boundaries:** Frozen Source Bundle (Identity v4) pins first-party `evoagent/**/*.py` bytes rather than the full OS/Python/Docker image; Docker provides restricted local isolation, not multi-tenant security. `pytest` currently emits one upstream Starlette `BlockingPortal` deprecation warning. When setting `EVOAGENT_E2E_DIR`, use an absolute path because relative paths resolve against the current working directory.
+
+## Attribution and scope
+
+EvoAgent is an independently implemented local-first application for **harness-level** prompt/skill optimization (bounded task-level PPC probes + evidence-backed cross-task lesson reuse), not LLM weight fine-tuning or general self-improving AI. Conceptual influences (RSIHub, Harness², RRSI) and licensing rules for any future code reuse are documented in `docs/REFERENCES.md`.
 
 ## Project documents
 
-- PRD.md: product scope and v1 acceptance criteria
-- TECHNICAL_DESIGN.md: architecture, contracts, persistence, and safety boundaries
-- PLAN.md: milestone sequence and acceptance gates
-- API_CONTRACT.md and UI_SPEC.md: future API and browser behavior
-- QA_CHECKLIST.md: verification targets
-- AGENTS.md: repository implementation constraints
-- docs/STATUS.md: verified progress and actual command results
-- docs/REFERENCES.md: prior art and attribution
-
-M5a and M5b implement the browser console, API, durable worker, experiment creation, and interactive run controls. On 2026-12-20, M6 Phase B v7 completed the formal three-configuration REAL comparison (Hill Climb, PPC, and PPC+Regularization under the shared Frozen Source Bundle `sha256:a8398d92...`, Evaluation Identity v4, FrozenEvaluationContract v5, and Gate comparison key): 12/12 provider requests succeeded, 15/15 attempts completed, 8,155/30,720 budgeted tokens (26.55%) were consumed (`cost_usd=null`), and 11/11 offline Docker replays passed as consistent; `date-parse-v1` showed a 1.0/1.0 ceiling effect across all three arms (each retained baseline), so no algorithm superiority or performance gain is claimed. M7 has not started. See `docs/STATUS.md` for verified evidence and limitations.
+- `PRD.md`: product scope and v1 acceptance criteria
+- `TECHNICAL_DESIGN.md`: architecture, contracts, persistence, and safety boundaries
+- `PLAN.md`: milestone sequence and acceptance gates
+- `API_CONTRACT.md` and `UI_SPEC.md`: API and browser console contracts
+- `QA_CHECKLIST.md`: verified v1 release acceptance checklist
+- `AGENTS.md`: repository implementation constraints
+- `docs/STATUS.md`: verified milestone progress, actual commands, outputs, and limitations
+- `docs/REFERENCES.md`: prior art, attribution, and scientific scope
